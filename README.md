@@ -1,6 +1,6 @@
 # SwiftBrowse
 
-Real browsers for agents. Read pages as compact accessibility snapshots, act on elements by reference, see only what an action changed, pull typed JSON with one schema, and turn a task an agent solved once into a flow that replays without it. Use it from JavaScript, the CLI, MCP, or an agent loop.
+Real browsers for agents. Read pages as compact accessibility snapshots, act on elements by reference, see only what an action changed, pull typed JSON with one schema, turn a task an agent solved once into a flow that replays without it, and watch pages for changes by field. Use it from JavaScript, the CLI, MCP, or an agent loop.
 
 [![CI](https://github.com/saksham-loonker/swiftbrowse/actions/workflows/ci.yml/badge.svg)](https://github.com/saksham-loonker/swiftbrowse/actions/workflows/ci.yml)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
@@ -14,6 +14,7 @@ SwiftBrowse drives your installed Chromium over CDP or Firefox over WebDriver Bi
 | **Diffs, not re-reads** | `snapshot({ diff: true })` returns the lines an action added or removed, each under its nearest unchanged ancestor. Refs are stable within a page, so a click that changes one button costs a few lines, not the page. |
 | **Schemas, not selectors one by one** | `scrape(schema)` returns typed JSON (numbers, URLs, booleans, nested record lists) from one in-page evaluation on either engine. |
 | **Flows, not prompts** | Record what an agent did; elements are stored by role and name, not ref. `replay(flow)` re-finds each one before every step, so the flow survives re-renders and runs with no model. Secrets typed into password, PIN or card fields become `{{placeholders}}`, never stored. |
+| **Watches that say what changed** | `watch` re-reads a page on a schedule and reports `items[url=…/a1].price: 19.99 → 17.49`, not "the page changed". Records match by key, so reordering is not a change; noisy fields can be ignored. |
 | **Pages too big to read** | `snapshot({ map: true })` outlines a page's boxes in 1-2% of its size; `within` zooms into one. `mode: 'data'` prints one line per record. |
 | **Your real sessions** | Imports scoped cookies from Chrome, Edge, Brave, Vivaldi, Chromium or Firefox profiles on Windows, macOS and Linux; or attach to a running browser. |
 | **Guard rails** | Site lock (`allowHosts`), MCP access tiers (read / read-write / everything), blocked local schemes, optional private-network checks, owner-only output files. |
@@ -107,6 +108,31 @@ const result = await other.replay(flow, { vars: { password: process.env.APP_PASS
 
 A step stores its element as `{ role, name, nth }`. Replay takes a fresh snapshot before each step and matches the exact role and name, then a case- and space-insensitive name, then a name that contains the recorded one. When an element is gone, the error names the step and the closest candidates. Recording covers `goto`, `click`, `type`, `select`, `hover`, `hold`, `press`, `scroll`, `drag`, `upload`, back, forward and reload.
 
+Replay heals itself: when a step only matched by the looser rules (a button renamed from "Add to cart" to "Add to cart (new)"), the result lists it in `healed` as `{ index, from, to }` and carries the updated flow in `result.flow`; the flow you passed in is not changed. `swiftbrowse replay flow.json --heal` writes it back to the file.
+
+## Watch
+
+```js
+import { connect, checkPage, watch } from 'swiftbrowse';
+
+const schema = { items: { selector: 'li.product', all: true, fields: { url: 'a @href', price: { selector: '.price', type: 'number' } } } };
+const r = await checkPage(page, { url: 'https://shop.example.com/sale', schema, key: 'url', ignore: ['items[].updatedAt'] });
+// first run stores a baseline; later runs return
+// { changed: true, changes: [{ path: 'items[url=…/a1].price', kind: 'changed', before: 19.99, after: 17.49 }, …] }
+
+const ac = new AbortController();
+await watch({ url, schema, key: 'url', every: '10m', signal: ac.signal, onChange: (r) => notify(r.changes) });
+```
+
+The baseline lives in a JSON file (default `.swiftbrowse/watch-<hash>.json`, owner-only) and advances after every check. Without a schema the page's read-mode snapshot is compared and the result carries a line diff. The loop reconnects after a failed check and never runs more often than every five seconds.
+
+```sh
+npx swiftbrowse watch https://shop.example.com/sale --schema=sale.json --key=url --every=10m --webhook=https://hooks.slack.com/…
+npx swiftbrowse watch https://example.com/status --once --exit-code    # cron: exit 1 when it changed
+```
+
+Each check prints one JSON line. `--webhook` POSTs the result with a `text` summary that Slack and Discord display as-is.
+
 ## Sessions
 
 | Option | Behavior |
@@ -137,6 +163,7 @@ npx swiftbrowse record stop --out=checkout.json
 npx swiftbrowse close
 
 npx swiftbrowse replay checkout.json --var=password=… --incognito   # no session: its own browser
+npx swiftbrowse watch https://example.com/pricing --every=1h --once --exit-code
 npx swiftbrowse browse-batch --file=urls.txt --mode=headless
 npx swiftbrowse doctor
 ```
@@ -157,7 +184,7 @@ Session commands share an authenticated daemon and write to `.swiftbrowse/`. Gen
 }
 ```
 
-Tools cover browsing, snapshots (with `map`, `within`, `diff`), `scrape`, `readable`, `text`, `extract`, `table`, `links`, navigation, interaction, `record_start`/`record_stop`/`replay`, screenshots, PDF, tabs, `logs`, `switch_engine` and `capabilities`. Every tool carries MCP annotations and an access tier: `SWIFTBROWSE_TIER=r` reads only, `rw` adds interaction and replay, `rwx` (default) adds upload and eval. `SWIFTBROWSE_ALLOW=a.com,*.b.org` locks navigation. Other settings: `SWIFTBROWSE_ENGINE`, `SWIFTBROWSE_MODE`, `SWIFTBROWSE_IDLE_MINUTES` (default 15). Legacy `BAREBROWSE_*` names are accepted.
+Tools cover browsing, snapshots (with `map`, `within`, `diff`), `scrape`, `readable`, `text`, `extract`, `table`, `links`, navigation, interaction, `record_start`/`record_stop`/`replay`, `watch_check`, screenshots, PDF, tabs, `logs`, `switch_engine` and `capabilities`. Every tool carries MCP annotations and an access tier: `SWIFTBROWSE_TIER=r` reads only, `rw` adds interaction and replay, `rwx` (default) adds upload and eval. `SWIFTBROWSE_ALLOW=a.com,*.b.org` locks navigation. Other settings: `SWIFTBROWSE_ENGINE`, `SWIFTBROWSE_MODE`, `SWIFTBROWSE_IDLE_MINUTES` (default 15). Legacy `BAREBROWSE_*` names are accepted.
 
 ## Agent loops
 

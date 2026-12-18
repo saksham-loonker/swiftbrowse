@@ -150,7 +150,16 @@ swiftbrowse scrape '{"title":"h1","items":{"selector":"li.product","all":true,"f
 |---------|-------------|
 | `swiftbrowse record start` | Record actions. Elements are stored by role + name, not ref; secret fields (password, PIN, card…) become `{{placeholders}}` |
 | `swiftbrowse record stop [--out=login.json]` | Save the flow (default `.swiftbrowse/flow-<timestamp>.json`, never auto-cleaned) |
-| `swiftbrowse replay login.json --var=password=…` | Replay in the open session, or in its own browser when none is open (cron-friendly). Re-finds every element before each step and names the closest matches if one is gone |
+| `swiftbrowse replay login.json --var=password=…` | Replay in the open session, or in its own browser when none is open (cron-friendly). Re-finds every element before each step and names the closest matches if one is gone. `--heal` saves renamed elements back into the file |
+
+### Watch pages for changes
+
+| Command | Description |
+|---------|-------------|
+| `swiftbrowse watch <url> --once` | Check once against the stored baseline; prints JSON with `changed` and `changes` (`path`, `kind`, `before`, `after`). Runs its own browser |
+| `swiftbrowse watch <url> --schema=s.json --key=url` | Compare typed fields; list records matched by `url`, so reordering is not a change. `--ignore=items[].updatedAt` skips noisy fields |
+| `swiftbrowse watch <url> --every=10m [--webhook=URL]` | Keep checking; one JSON line per check, changes POSTed to the webhook |
+| `swiftbrowse watch <url> --once --exit-code` | For cron/CI: exit 1 when the page changed |
 
 ## Workflow Pattern
 
@@ -168,6 +177,7 @@ swiftbrowse scrape '{"title":"h1","items":{"selector":"li.product","all":true,"f
 - **Use `snapshot --diff` after an action** — a few lines instead of the whole page
 - **Use `scrape` for structured data** — one call instead of many `extract`s
 - **Record repetitive tasks** with `record start`/`record stop`, then `replay` them without an agent
+- **Use `watch` to monitor a page** instead of re-reading it yourself; give it a schema and `--key` for record lists
 - **Use `fill` instead of `type`** when replacing existing text in input fields
 - **On a big page, `snapshot --map` then `snapshot --within=<ref or name>`** instead of reading the whole file; refs in `--within` come from the last snapshot
 - **Use `--mode=read`** for snapshot when you need to extract article content or data

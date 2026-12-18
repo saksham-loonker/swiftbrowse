@@ -226,3 +226,52 @@ describe('upstream-sync renames', () => {
     assert.equal(mapPath('src/zoom.js'), 'src/zoom.js');
   });
 });
+
+describe('watch: diffValues()', async () => {
+  const { diffValues, parseInterval } = await import('../../src/watch.js');
+
+  it('reports changed, added and removed fields by path', () => {
+    assert.deepEqual(diffValues({ a: 1, b: 'x', c: [1, 2] }, { a: 2, c: [1, 2, 3], d: true }), [
+      { path: 'a', kind: 'changed', before: 1, after: 2 },
+      { path: 'b', kind: 'removed', before: 'x' },
+      { path: 'c[2]', kind: 'added', after: 3 },
+      { path: 'd', kind: 'added', after: true },
+    ]);
+    assert.deepEqual(diffValues({ a: 1 }, { a: 1 }), []);
+    assert.deepEqual(diffValues('old', 'new'), [{ path: '', kind: 'changed', before: 'old', after: 'new' }]);
+  });
+
+  it('matches list records by key, so reordering is not a change', () => {
+    const before = { items: [{ sku: 'A', p: 1 }, { sku: 'B', p: 2 }] };
+    const after = { items: [{ sku: 'C', p: 3 }, { sku: 'B', p: 2 }, { sku: 'A', p: 5 }] };
+    assert.deepEqual(diffValues(before, after, { key: 'sku' }), [
+      { path: 'items[sku=A].p', kind: 'changed', before: 1, after: 5 },
+      { path: 'items[sku=C]', kind: 'added', after: { sku: 'C', p: 3 } },
+    ]);
+  });
+
+  it('ignores listed paths, including any list index', () => {
+    const before = { at: 1, items: [{ n: 'a', t: 1 }] };
+    const after = { at: 2, items: [{ n: 'a', t: 2 }] };
+    assert.deepEqual(diffValues(before, after, { ignore: ['at', 'items[].t'] }), []);
+  });
+
+  it('parses intervals and refuses tiny ones', () => {
+    assert.equal(parseInterval('30s'), 30000);
+    assert.equal(parseInterval('10m'), 600000);
+    assert.equal(parseInterval(90), 90000);
+    assert.throws(() => parseInterval('1s'), /at least 5s/);
+    assert.throws(() => parseInterval('soon'), /invalid interval/);
+  });
+});
+
+describe('flow healing: matchTarget()', async () => {
+  const { matchTarget } = await import('../../src/flow.js');
+  const snap = '- main [ref=1]\n  - button "Add to cart (2)" [ref=5]\n  - button "Save" [ref=6]';
+
+  it('marks exact matches exact and fallbacks healable, with the current name', () => {
+    assert.deepEqual(matchTarget(snap, { role: 'button', name: 'Save', nth: 0 }), { ref: '6', target: { role: 'button', name: 'Save', nth: 0 }, exact: true });
+    assert.deepEqual(matchTarget(snap, { role: 'button', name: 'Add to cart', nth: 0 }), { ref: '5', target: { role: 'button', name: 'Add to cart (2)', nth: 0 }, exact: false });
+    assert.equal(matchTarget(snap, { role: 'link', name: 'Save' }), null);
+  });
+});

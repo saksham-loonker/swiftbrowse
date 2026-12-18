@@ -1,5 +1,11 @@
 # SwiftBrowse migration
 
+## 0.33
+
+Additive only. New: `checkPage()`, `watch()`, `diffValues()`, `parseInterval()`; the CLI `watch` command;
+the MCP `watch_check` tool (tier `r`); `replay()` results gain `healed` and `flow` when renamed elements
+were matched, and `swiftbrowse replay --heal` saves them. Existing calls behave as before.
+
 ## 0.32
 
 This release merges BareBrowse through v0.31.1 (`8fd537f`) and adds snapshot diffs,

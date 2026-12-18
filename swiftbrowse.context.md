@@ -13,7 +13,9 @@ SwiftBrowse 0.32.0 is an Apache-2.0 JavaScript ESM library for browser automatio
 
 Connect, navigate, and snapshot to observe element references. Act through references; refs stay stable until a navigation. After an action, `snapshot({ diff: true })` returns only the changed lines. On big pages use `snapshot({ map: true })` and then `within`; for record-like pages use `mode: 'data'`. For content use `readable()` or `text()`; for data use `scrape(schema)` (typed JSON in one call), `extract()`, `links()`, or `table()`. Always close library sessions in `finally`; use `swiftbrowse close` for CLI sessions.
 
-Repeatable tasks: `startRecording()`, act, `stopRecording()` returns a JSON flow that stores elements by role and name; `replay(flow, { vars })` re-finds them per step and needs no model. Secret fields are recorded as `{{placeholders}}`.
+Repeatable tasks: `startRecording()`, act, `stopRecording()` returns a JSON flow that stores elements by role and name; `replay(flow, { vars })` re-finds them per step and needs no model. Secret fields are recorded as `{{placeholders}}`. When a step matched a renamed element, the result lists it in `healed` and returns the updated flow as `result.flow`.
+
+Change monitoring: `checkPage(page, { url, schema, key, ignore })` compares a reading with the stored baseline and returns `{ changed, changes: [{ path, kind, before, after }] }`; `watch({ url, every, onChange, signal })` repeats it. MCP: `watch_check`. CLI: `swiftbrowse watch <url> --once --exit-code`.
 
 `browse` uses the same engine and cleanup as `connect`. Chromium uses CDP; Firefox uses BiDi. Check capabilities before raw protocol or engine-specific operations. Viewports accept strings and objects. Selector screenshots throw when no element matches.
 

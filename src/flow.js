@@ -92,24 +92,40 @@ export function indexSnapshot(text) {
 const fold = (/** @type {string} */ s) => s.toLowerCase().replace(/\s+/g, ' ').trim();
 
 /**
- * Find a target's ref in a snapshot. Matches exact role+name first, then
+ * Find a target in a snapshot. Matches exact role+name first, then
  * case/whitespace-insensitive name, then a name that contains the recorded
  * one — the same element after a label tweak ("Add to cart" → "Add to cart (2)").
+ * Returns the element's ref and its target as the page names it now; `exact`
+ * is false when the match needed a fallback (the flow can be healed).
+ * @param {string} text - snapshot text
+ * @param {Target} target
+ * @returns {{ ref: string, target: Target, exact: boolean } | null}
+ */
+export function matchTarget(text, target) {
+  const lines = text.split('\n').map(parseSnapshotLine).filter((p) => p !== null);
+  const pick = (/** @type {typeof lines} */ list) => {
+    if (!list.length) return null;
+    return list[target.nth ?? 0] ?? (list.length === 1 ? list[0] : null);
+  };
+  const sameRole = lines.filter((p) => p.role === target.role);
+  const want = fold(target.name);
+  const exact = pick(sameRole.filter((p) => p.name === target.name));
+  const hit = exact
+    ?? pick(sameRole.filter((p) => fold(p.name) === want))
+    ?? (want ? pick(sameRole.filter((p) => fold(p.name).includes(want))) : null);
+  if (!hit) return null;
+  const nth = sameRole.filter((p) => p.name === hit.name).indexOf(hit);
+  return { ref: hit.ref, target: { role: hit.role, name: hit.name, nth }, exact: !!exact };
+}
+
+/**
+ * Find a target's ref in a snapshot (see {@link matchTarget}).
  * @param {string} text - snapshot text
  * @param {Target} target
  * @returns {string | null} ref
  */
 export function resolveTarget(text, target) {
-  const lines = text.split('\n').map(parseSnapshotLine).filter((p) => p !== null);
-  const pick = (/** @type {typeof lines} */ list) => {
-    if (!list.length) return null;
-    return (list[target.nth ?? 0] ?? (list.length === 1 ? list[0] : null))?.ref ?? null;
-  };
-  const sameRole = lines.filter((p) => p.role === target.role);
-  const want = fold(target.name);
-  return pick(sameRole.filter((p) => p.name === target.name))
-    ?? pick(sameRole.filter((p) => fold(p.name) === want))
-    ?? (want ? pick(sameRole.filter((p) => fold(p.name).includes(want))) : null);
+  return matchTarget(text, target)?.ref ?? null;
 }
 
 const SECRET_NAME = /pass(word|code|phrase)?|\bpin\b|secret|token|otp|one[- ]time|cvv|cvc|security code|card number|iban|ssn/i;
@@ -202,6 +218,10 @@ export function createRecorder(describe) {
  * @property {boolean} ok
  * @property {number} completed - steps that ran
  * @property {Array<{ index: number, action: string, ref?: string, ms: number }>} log
+ * @property {Array<{ index: number, from: Target, to: Target }>} healed - steps whose element
+ *   was found only by a fallback match (its label changed)
+ * @property {Flow} [flow] - when anything healed: the flow with those targets updated to
+ *   how the page names them now; save it to keep the flow exact
  */
 
 /**
@@ -219,11 +239,26 @@ export async function replayFlow(page, flow, opts = {}) {
   const settleMs = opts.settleMs ?? 4000;
   /** @type {ReplayResult['log']} */
   const log = [];
-  const find = async (/** @type {Target} */ target, /** @type {number} */ index, /** @type {string} */ action) => {
+  /** @type {ReplayResult['healed']} */
+  const healed = [];
+  /** @type {Flow} */
+  const healedFlow = structuredClone(flow);
+  /**
+   * @param {Target} target
+   * @param {number} index
+   * @param {string} action
+   * @param {'target'|'to'} [field]
+   */
+  const find = async (target, index, action, field = 'target') => {
     for (const view of [{ mode: 'act' }, false]) {
       const text = await page.snapshot(view);
-      const ref = resolveTarget(text, target);
-      if (ref) return ref;
+      const m = matchTarget(text, target);
+      if (!m) continue;
+      if (!m.exact) {
+        healed.push({ index, from: target, to: m.target });
+        /** @type {any} */ (healedFlow.steps[index])[field] = m.target;
+      }
+      return m.ref;
     }
     const close = closest(await page.snapshot({ mode: 'act' }), target);
     throw new Error(`replay step ${index + 1} (${action}): no ${target.role} "${target.name}" on the page`
@@ -248,7 +283,7 @@ export async function replayFlow(page, flow, opts = {}) {
       case 'upload': await page.upload(ref = await find(step.target, index, step.action), step.files.map((f) => fillVars(f, vars))); break;
       case 'drag': {
         ref = await find(step.target, index, step.action);
-        await page.drag(ref, await find(step.to, index, step.action));
+        await page.drag(ref, await find(step.to, index, step.action, 'to'));
         break;
       }
       case 'press': await page.press(step.key); break;
@@ -263,7 +298,7 @@ export async function replayFlow(page, flow, opts = {}) {
     }
     log.push({ index, action: step.action, ...(ref ? { ref } : {}), ms: Date.now() - t0 });
   }
-  return { ok: true, completed: log.length, log };
+  return { ok: true, completed: log.length, log, healed, ...(healed.length ? { flow: healedFlow } : {}) };
 }
 
 /**

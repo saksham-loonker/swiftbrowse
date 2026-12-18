@@ -66,6 +66,8 @@ if (args.includes('--daemon-internal')) {
   await cmdProxy(args[1] === 'start' ? 'recordStart' : 'recordStop', { out: parseFlag('--out') });
 } else if (cmd === 'replay' && args[1]) {
   await cmdReplay();
+} else if (cmd === 'watch' && args[1]) {
+  await cmdWatch();
 } else if (cmd === 'readable') {
   await cmdProxy('readable');
 } else if (cmd === 'screenshot') {
@@ -306,7 +308,12 @@ async function cmdReplay() {
   const page = await connect(browseOptions());
   try {
     const result = await page.replay(flow, { vars });
-    process.stdout.write(JSON.stringify(result) + '\n');
+    const { flow: healed, ...summary } = result;
+    process.stdout.write(JSON.stringify(summary) + '\n');
+    if (healed && hasFlag('--heal') && !args[1].trim().startsWith('{')) {
+      writeFileSync(args[1], JSON.stringify(healed, null, 2) + '\n');
+      process.stderr.write(`healed ${result.healed.length} step(s) in ${args[1]}\n`);
+    }
     if (hasFlag('--snapshot')) process.stdout.write(await page.snapshot() + '\n');
   } catch (err) {
     process.stderr.write(`Error: ${err.message}\n`);
@@ -314,6 +321,68 @@ async function cmdReplay() {
   } finally {
     await page.close();
   }
+}
+
+/**
+ * Watch a page for changes. Prints one JSON line per check (or only changes
+ * with --quiet); --once checks a single time (cron), --exit-code exits 1 when
+ * it changed. Baselines live in .swiftbrowse/watch-*.json (or --state).
+ */
+async function cmdWatch() {
+  const { connect } = await import('./src/index.js');
+  const { checkPage, watchLoop, postWebhook, defaultStatePath } = await import('./src/watch.js');
+  const url = args[1];
+  const schemaArg = parseFlag('--schema');
+  const opts = {
+    url,
+    schema: schemaArg ? readJsonArg(schemaArg, 'schema') : undefined,
+    key: parseFlag('--key'),
+    ignore: parseFlagAll('--ignore'),
+    every: parseFlag('--every') || '10m',
+  };
+  const outputDir = resolve('.swiftbrowse');
+  opts.statePath = parseFlag('--state') ? resolve(parseFlag('--state')) : defaultStatePath(outputDir, opts);
+  const webhook = parseFlag('--webhook');
+  const quiet = hasFlag('--quiet');
+  const connectOpts = browseOptions();
+  // Logged-in pages: bring the user's cookies, as `open` and `browse` do.
+  const open = async (/** @type {object} */ o) => {
+    const page = await connect(o);
+    if (!connectOpts.incognito && connectOpts.cookies !== false) {
+      try { await page.injectCookies(url, { browser: connectOpts.browser }); } catch { /* public page */ }
+    }
+    return page;
+  };
+  const report = async (/** @type {any} */ r) => {
+    const { value, ...line } = r;
+    if (hasFlag('--print-value')) line.value = value;
+    if (!quiet || r.changed) process.stdout.write(JSON.stringify(line) + '\n');
+    if (r.changed && webhook) {
+      try { await postWebhook(webhook, r); } catch (err) { process.stderr.write(`webhook: ${err.message}\n`); }
+    }
+  };
+
+  if (hasFlag('--once')) {
+    const page = await open(connectOpts);
+    try {
+      const r = await checkPage(page, opts);
+      await report(r);
+      if (r.changed && hasFlag('--exit-code')) process.exitCode = 1;
+    } catch (err) {
+      process.stderr.write(`Error: ${err.message}\n`);
+      process.exitCode = 2;
+    } finally {
+      await page.close();
+    }
+    return;
+  }
+  const stop = new AbortController();
+  for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, () => stop.abort());
+  await watchLoop(open, {
+    ...opts, connect: connectOpts, signal: stop.signal,
+    onCheck: report,
+    onError: (err) => process.stderr.write(`watch: ${err.message} (retrying next interval)\n`),
+  });
 }
 
 async function cmdBrowseBatch() {
@@ -783,6 +852,16 @@ Flows (record once, replay without an agent):
   swiftbrowse record stop [--out=F]  Save the flow -> .swiftbrowse/flow-*.json (never auto-cleaned)
   swiftbrowse replay <flow.json> [--var=name=value]...  In the open session, or a browser of its own
                                     (one-shot takes browse flags: --engine, --mode, --incognito; --snapshot prints the end state)
+                                    --heal saves the flow back when renamed elements were matched
+
+Watch (page-change monitoring; runs its own browser):
+  swiftbrowse watch <url> [--schema=F|'{...}'] [--every=10m]  One JSON line per check; changes by field path
+    --once [--exit-code]            Check once (cron); --exit-code exits 1 when the page changed
+    --key=FIELD                     Match list records by this field (reorders are not changes)
+    --ignore=PATH                   Leave a field out of the comparison (repeatable, e.g. items[].updatedAt)
+    --webhook=URL                   POST changes as JSON (with a Slack/Discord-friendly "text")
+    --state=FILE                    Baseline file (default .swiftbrowse/watch-<hash>.json)
+    --quiet / --print-value         Only print changes / include the full reading
 
 Tabs:
   swiftbrowse tabs                   List open tabs

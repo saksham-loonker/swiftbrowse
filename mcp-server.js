@@ -22,6 +22,7 @@ import { attachCapture, formatLogs } from './src/capture.js';
 import { parseAllowHosts } from './src/site-lock.js';
 import { env } from './src/env.js';
 import { withTimeout } from './src/with-timeout.js';
+import { checkPage, defaultStatePath } from './src/watch.js';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -251,7 +252,7 @@ export const TOOL_TIER = {
   browse: 'r', goto: 'r', back: 'r', forward: 'r', reload: 'r', scroll: 'r',
   snapshot: 'r', readable: 'r', screenshot: 'r', pdf: 'r', wait_for: 'r', tabs: 'r',
   capabilities: 'r', assess: 'r', logs: 'r', text: 'r', extract: 'r', links: 'r', table: 'r',
-  scrape: 'r', record_start: 'r', record_stop: 'r', replay: 'rw',
+  scrape: 'r', record_start: 'r', record_stop: 'r', replay: 'rw', watch_check: 'r',
   click: 'rw', type: 'rw', press: 'rw', select: 'rw', drag: 'rw', hover: 'rw', hold: 'rw', switch_engine: 'rw',
   upload: 'rwx', eval: 'rwx',
 };
@@ -355,6 +356,20 @@ export const TOOLS = [
     name: 'scrape',
     description: 'Extract structured JSON from the current page with a declarative schema, in one call. Each key maps to a CSS selector string ("h1"), "selector @attr" for an attribute ("a.next @href"), "selector []" for every match, or an object {selector, attr, all, type: string|number|integer|boolean|url|html, pattern (regex, first group wins), default, fields (nested schema read from each match)}. Example: {"title":"h1","items":{"selector":"li.product","all":true,"fields":{"name":".name","price":{"selector":".price","type":"number"},"url":{"selector":"a","attr":"href","type":"url"}}}}. Prefer this over many extract calls.',
     inputSchema: { type: 'object', properties: { schema: { type: 'object', description: 'Output key → field (see description).' } }, required: ['schema'] },
+  },
+  {
+    name: 'watch_check',
+    description: 'Check whether a page changed since the last check: navigates the session to url, reads it (with the scrape schema, or a read-mode snapshot without one), compares with the stored baseline and stores the new reading. Returns changed, and per-field changes like {"path":"items[sku=A1].price","kind":"changed","before":19.99,"after":17.49} (or a snapshot diff). The first check only records a baseline. Use key to match list records by a field so reordering is not a change.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string' },
+        schema: { type: 'object', description: 'Scrape schema (see scrape). Omit to compare the page text.' },
+        key: { type: 'string', description: 'Field that identifies records in lists, e.g. "url".' },
+        ignore: { type: 'array', items: { type: 'string' }, description: 'Field paths to leave out, e.g. ["items[].updatedAt"].' },
+      },
+      required: ['url'],
+    },
   },
   {
     name: 'record_start',
@@ -684,6 +699,12 @@ async function handleToolCall(name, args) {
       return page.table(args.selector);
     }, TIMEOUTS.snapshot);
     case 'scrape': return withRetry(async () => (await getPage()).scrape(args.schema), TIMEOUTS.snapshot);
+    case 'watch_check': return withRetry(async () => {
+      const page = await getPage();
+      const opts = { url: args.url, schema: args.schema, key: args.key, ignore: args.ignore };
+      const { value: _v, statePath: _s, ...r } = await checkPage(page, { ...opts, statePath: defaultStatePath(OUTPUT_DIR, opts) });
+      return JSON.stringify(r);
+    }, TIMEOUTS.goto);
     case 'record_start': {
       (await getPage()).startRecording();
       return 'recording — act as usual, then call record_stop';

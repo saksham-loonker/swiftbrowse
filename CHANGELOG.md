@@ -1,5 +1,22 @@
 # SwiftBrowse changelog
 
+## 0.33.0
+
+### Added
+
+- **Page-change watching.** `checkPage(page, { url, schema, key, ignore })` reads a page
+  (with a `scrape` schema, or its readable text) and compares it with a baseline stored in
+  an owner-only JSON file. Changes come back by field path — `items[url=…/a1].price`
+  changed 19.99 → 17.49, `items[url=…/c3]` added — with list records matched by `key`
+  so reordering is not a change, and `ignore` paths (`items[].updatedAt`) left out.
+  `watch({ every, onChange, signal })` repeats it and reconnects after failures.
+  CLI `swiftbrowse watch <url>` (`--every`, `--once --exit-code` for cron, `--webhook`
+  posting Slack/Discord-ready JSON); MCP `watch_check` (read tier).
+- **Self-healing replay.** When a flow step matches its element only by the looser name
+  rules, `replay()` reports it in `healed` (`{ index, from, to }`) and returns the updated
+  flow as `result.flow` without changing the input. `swiftbrowse replay flow.json --heal`
+  writes it back.
+
 ## 0.32.0
 
 ### Added

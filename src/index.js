@@ -42,6 +42,7 @@ import { join as pathJoin } from 'node:path';
 import { chmodSync, rmSync } from 'node:fs';
 import { createScrapingTools } from './scrape.js';
 import { enhancePage } from './enhance.js';
+import { watchLoop } from './watch.js';
 
 /**
  * Browse a URL and return an ARIA snapshot.
@@ -1566,3 +1567,16 @@ function extractProps(props) {
 // circular import. Re-exported (from the local import above) so existing
 // importers of `src/index.js` and the public API keep working unchanged.
 export { isChallengePage };
+
+export { checkPage, diffValues, parseInterval } from './watch.js';
+
+/**
+ * Watch a page on an interval: read it (scrape schema, or a read-mode
+ * snapshot), compare with the stored baseline and call `onChange` with what
+ * changed. Runs until `signal` aborts. See watch.js.
+ * @param {import('./watch.js').WatchLoopOptions} opts
+ * @returns {Promise<void>}
+ */
+export function watch(opts) {
+  return watchLoop(connect, opts);
+}

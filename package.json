@@ -1,6 +1,6 @@
 {
   "name": "swiftbrowse",
-  "version": "0.32.0",
+  "version": "0.33.0",
   "description": "Real browsers for agents: Chromium + Firefox, compact ARIA snapshots with diffs, schema scraping, record/replay flows, authenticated browsing.",
   "repository": {
     "type": "git",
