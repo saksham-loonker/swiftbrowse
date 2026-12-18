@@ -48,6 +48,7 @@ if (args.includes('--daemon-internal')) {
     map: hasFlag('--map') || undefined, full: hasFlag('--full') || undefined,
     maxChars: parseFlag('--max-chars') && Number(parseFlag('--max-chars')),
     settle: hasFlag('--no-settle') ? false : undefined,
+    diff: hasFlag('--diff') || undefined,
   });
 } else if (cmd === 'text') {
   await cmdProxy('text', { maxChars: parseFlag('--max-chars') });
@@ -59,6 +60,12 @@ if (args.includes('--daemon-internal')) {
   await cmdProxy('table', { selector: args[1] && !args[1].startsWith('--') ? args[1] : undefined });
 } else if (cmd === 'browse-batch') {
   await cmdBrowseBatch();
+} else if (cmd === 'scrape' && args[1]) {
+  await cmdProxy('scrape', { schema: readJsonArg(args[1], 'schema') });
+} else if (cmd === 'record' && (args[1] === 'start' || args[1] === 'stop')) {
+  await cmdProxy(args[1] === 'start' ? 'recordStart' : 'recordStop', { out: parseFlag('--out') });
+} else if (cmd === 'replay' && args[1]) {
+  await cmdReplay();
 } else if (cmd === 'readable') {
   await cmdProxy('readable');
 } else if (cmd === 'screenshot') {
@@ -205,6 +212,8 @@ async function cmdProxy(command, cmdArgs) {
       process.stdout.write(`${result.file}\n${result.note}\n`);
     } else if (result.file) {
       process.stdout.write(`${result.file}\n`);
+    } else if (result.text !== undefined) {
+      process.stdout.write(result.text + '\n');
     } else if (result.value !== undefined) {
       process.stdout.write(JSON.stringify(result.value) + '\n');
     } else if (command === 'close') {
@@ -254,6 +263,56 @@ async function oneShot() {
   } catch (err) {
     process.stderr.write(`Error: ${err.message}\n`);
     process.exit(1);
+  }
+}
+
+/**
+ * A JSON argument given inline ('{"title":"h1"}') or as a file path.
+ * @param {string} arg
+ * @param {string} what - for the error message
+ */
+function readJsonArg(arg, what) {
+  const text = arg.trim().startsWith('{') ? arg : readFileSync(arg, 'utf8');
+  try { return JSON.parse(text); } catch (err) {
+    process.stderr.write(`Error: ${what} is not valid JSON: ${err.message}\n`);
+    process.exit(1);
+  }
+}
+
+/** --var=name=value (repeatable) → { name: value }. */
+function parseVars() {
+  /** @type {Record<string, string>} */
+  const vars = {};
+  for (const v of parseFlagAll('--var') || []) {
+    const eq = v.indexOf('=');
+    if (eq < 1) { process.stderr.write(`Error: --var expects name=value (got "${v}")\n`); process.exit(1); }
+    vars[v.slice(0, eq)] = v.slice(eq + 1);
+  }
+  return vars;
+}
+
+/**
+ * Replay a recorded flow: in the open session if there is one, otherwise in a
+ * browser of its own that is closed afterwards (deterministic, no daemon, cron-friendly).
+ */
+async function cmdReplay() {
+  const flow = readJsonArg(args[1], 'flow');
+  const vars = parseVars();
+  if (existsSync(join(resolve('.swiftbrowse'), 'session.json'))) {
+    await cmdProxy('replay', { flow, vars });
+    return;
+  }
+  const { connect } = await import('./src/index.js');
+  const page = await connect(browseOptions());
+  try {
+    const result = await page.replay(flow, { vars });
+    process.stdout.write(JSON.stringify(result) + '\n');
+    if (hasFlag('--snapshot')) process.stdout.write(await page.snapshot() + '\n');
+  } catch (err) {
+    process.stderr.write(`Error: ${err.message}\n`);
+    process.exitCode = 1;
+  } finally {
+    await page.close();
   }
 }
 
@@ -696,6 +755,7 @@ Navigation:
     --full                          Skip the auto map. A snapshot over --max-chars (default 30000) is saved
                                     in full and the map is printed after the path, to zoom from.
     --no-settle                     Don't wait for the network to go quiet (up to 3s) before the first snapshot after a goto
+    --diff                          Print only what changed since the last snapshot with the same options
   swiftbrowse readable               Clean article text -> .swiftbrowse/article-*.txt
   swiftbrowse screenshot [--format]  Screenshot -> .swiftbrowse/screenshot-*.png
   swiftbrowse pdf [--landscape]      PDF export -> .swiftbrowse/page-*.pdf
@@ -711,6 +771,18 @@ Interaction:
   swiftbrowse select <ref> <value>   Select dropdown value
   swiftbrowse drag <from> <to>       Drag element to another
   swiftbrowse upload <ref> <files..> Upload files to file input
+
+Extraction:
+  swiftbrowse text [--max-chars=N]   Main text of the page
+  swiftbrowse extract <selector> [--all] [--attr=NAME]
+  swiftbrowse links | table [selector]
+  swiftbrowse scrape <schema.json | '{...}'>  Structured JSON from a declarative schema (one round trip)
+
+Flows (record once, replay without an agent):
+  swiftbrowse record start           Record actions by element role + name (secrets become {{placeholders}})
+  swiftbrowse record stop [--out=F]  Save the flow -> .swiftbrowse/flow-*.json (never auto-cleaned)
+  swiftbrowse replay <flow.json> [--var=name=value]...  In the open session, or a browser of its own
+                                    (one-shot takes browse flags: --engine, --mode, --incognito; --snapshot prints the end state)
 
 Tabs:
   swiftbrowse tabs                   List open tabs
@@ -743,7 +815,6 @@ MCP:
 As a library:
   import { browse, connect } from 'swiftbrowse';
 
-Extraction: text [--max-chars=N], extract <selector> [--all] [--attr=NAME], links, table [selector]
 Batch: swiftbrowse browse-batch <url>... [--file=urls.txt] [--engine=firefox]
 Screenshots: --selector=CSS crops to the matching element
 More: see README.md or commands/swiftbrowse.md

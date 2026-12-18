@@ -229,9 +229,11 @@ export async function runDaemon(opts, outputDir, initialUrl) {
       return isHttpError(status) ? { ok: true, status } : { ok: true };
     },
 
-    async snapshot({ mode, links, within, map, full, maxChars, settle }) {
+    async snapshot({ mode, links, within, map, full, maxChars, settle, diff }) {
       await settleOnce(settle);
       const pruneMode = mode || defaultPruneMode;
+      // A diff is small by design: print it, no file.
+      if (diff) return { ok: true, text: await page.snapshot({ mode: pruneMode, links, within, map, diff: true }) };
       const text = await page.snapshot({ mode: pruneMode, links, within, map });
       const ts = new Date().toISOString().replace(/[:.]/g, '-');
       const file = join(absDir, `page-${ts}.yml`);
@@ -390,6 +392,30 @@ export async function runDaemon(opts, outputDir, initialUrl) {
       if (!selector) return { ok: false, error: 'selector is required' };
       const value = await page.extract(selector, { all: Boolean(all), attr: attr || undefined });
       return { ok: true, value };
+    },
+
+    async scrape({ schema }) {
+      if (!schema || typeof schema !== 'object') return { ok: false, error: 'schema (a JSON object) is required' };
+      return { ok: true, value: await page.scrape(schema) };
+    },
+
+    async recordStart() {
+      page.startRecording();
+      return { ok: true };
+    },
+
+    async recordStop({ out }) {
+      const flow = page.stopRecording();
+      const ts = new Date().toISOString().replace(/[:.]/g, '-');
+      // Flows are the user's assets: never matched by the age-based cleanup.
+      const file = out ? resolve(out) : join(absDir, `flow-${ts}.json`);
+      writeFilePrivate(file, JSON.stringify(flow, null, 2));
+      return { ok: true, file };
+    },
+
+    async replay({ flow, vars }) {
+      if (!flow || typeof flow !== 'object') return { ok: false, error: 'flow (a JSON object) is required' };
+      return { ok: true, value: await page.replay(flow, { vars: vars || {} }) };
     },
 
     async links() {

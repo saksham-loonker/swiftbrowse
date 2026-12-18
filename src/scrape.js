@@ -2,6 +2,8 @@
 // Modified for SwiftBrowse; includes BareBrowse code. Attribution and changes: NOTICE.
 /** Structured extraction shared by CDP and BiDi. Expressions contain JSON-encoded arguments only. */
 
+import { compileSchema, runSchemaInPage } from './schema.js';
+
 /**
  * @param {(expression: string) => Promise<any>} evaluate
  */
@@ -61,6 +63,16 @@ export function createScrapingTools(evaluate) {
         if (!headers.length && allRows.length) headers = cells(allRows[0]);
         return { headers, rows: rows.map(cells) };
       }, selector);
+    },
+
+    /**
+     * Extract structured data described by a schema, in one page evaluation.
+     * See schema.js for the schema format.
+     * @param {import('./schema.js').Schema} schema
+     * @returns {Promise<Record<string, any>>}
+     */
+    async scrape(schema) {
+      return run(runSchemaInPage, compileSchema(schema));
     },
 
     /** @returns {Promise<Array<{href: string, text: string}>>} */

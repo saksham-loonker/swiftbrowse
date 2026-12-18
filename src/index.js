@@ -41,6 +41,7 @@ import { clientSwapped } from './client-swap.js';
 import { join as pathJoin } from 'node:path';
 import { chmodSync, rmSync } from 'node:fs';
 import { createScrapingTools } from './scrape.js';
+import { enhancePage } from './enhance.js';
 
 /**
  * Browse a URL and return an ARIA snapshot.
@@ -154,7 +155,9 @@ export async function browse(url, opts = {}) {
  * (`'list after "Other flights"'`). Any `mode` and `links` apply inside a zoom,
  * where the box is the whole page. Two or more matches return the map with the
  * matches marked; none, or a ref that is gone, throws. `within` wins over `map`.
- * @typedef {{ mode?: 'act'|'browse'|'navigate'|'full'|'read'|'data', links?: boolean, map?: boolean, within?: string|number|Array<string|number> }} SnapshotOptions
+ * `diff: true` returns only what changed since the last snapshot taken with the same
+ * options (see snapshot-diff.js); `diffContext` adds unchanged lines around each change.
+ * @typedef {{ mode?: 'act'|'browse'|'navigate'|'full'|'read'|'data', links?: boolean, map?: boolean, within?: string|number|Array<string|number>, diff?: boolean, diffContext?: number }} SnapshotOptions
  */
 
 /**
@@ -252,6 +255,15 @@ export function resolveEngine(opts, probe) {
  *   would be a self-reference, since `Page` is `ReturnType<typeof connect>`.
  */
 export async function connect(opts = {}) {
+  return enhancePage(await connectEngine(opts));
+}
+
+/**
+ * Engine dispatch and the Chromium page handle; connect() adds the
+ * engine-independent features (enhance.js) on top.
+ * @param {object} opts - see {@link connect}
+ */
+async function connectEngine(opts = {}) {
   const viewport = parseViewport(opts.viewport);
   opts = { ...opts, viewport };
   if (opts.engine && !['chromium', 'firefox'].includes(opts.engine)) throw new Error('engine must be chromium or firefox');

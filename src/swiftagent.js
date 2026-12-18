@@ -37,10 +37,14 @@ const settle = () => new Promise((r) => setTimeout(r, SETTLE_MS));
 
 /**
  * Create bareagent-compatible browse tools.
- * @param {import('./index.js').ConnectOptions} [opts] - Options passed to connect() for session tools
+ * @param {import('./index.js').ConnectOptions & { diffAfterAction?: boolean }} [opts] - Options passed
+ *   to connect() for session tools. `diffAfterAction: true` makes click/type/press/… return only
+ *   what the action changed (a snapshot diff) instead of the whole snapshot: far fewer tokens per step.
  * @returns {{ tools: BrowseTool[], close: () => Promise<void> }}
  */
 export function createBrowseTools(opts = {}) {
+  const { diffAfterAction = false, ...connectOpts } = opts;
+  opts = connectOpts;
   let _page = null;
 
   async function getPage() {
@@ -52,7 +56,7 @@ export function createBrowseTools(opts = {}) {
     const page = await getPage();
     await fn(page);
     await settle();
-    return await page.snapshot();
+    return await page.snapshot(diffAfterAction ? { diff: true } : undefined);
   }
 
   /** @type {BrowseTool[]} */
@@ -91,11 +95,12 @@ export function createBrowseTools(opts = {}) {
         properties: {
           pruneMode: { type: 'string', enum: ['act', 'read', 'data'], description: '"act" (default) for interactive elements only; "read" for paragraphs and long text (articles/docs); "data": one line per record — tables with headers, repeated items grouped; for data pages, not articles. Output starts with a legend line; read it as: table rows `row "<label>": <column>: <value> · …`, groups `<label>: a, b, c`, and a title line followed by detail lines is one block up to the next title line. Main content only: use "act" for menus and page controls.' },
           links: { type: 'boolean', description: 'Show each link\'s absolute URL after its name: link "name" <url> [ref=N]. Default off.' },
+          diff: { type: 'boolean', description: 'Only what changed since the last snapshot with the same options (+/- lines). Falls back to the full snapshot after navigation.' },
         },
       },
-      execute: async (/** @type {{ pruneMode?: string, links?: boolean }} */ { pruneMode, links } = {}) => {
+      execute: async (/** @type {{ pruneMode?: string, links?: boolean, diff?: boolean }} */ { pruneMode, links, diff } = {}) => {
         const page = await getPage();
-        return await page.snapshot(pruneMode || links ? { mode: pruneMode, links } : undefined);
+        return await page.snapshot(pruneMode || links || diff ? { mode: pruneMode, links, diff } : undefined);
       },
     },
     {
@@ -321,6 +326,23 @@ export function createBrowseTools(opts = {}) {
         return JSON.stringify(page.downloads.map((d) => ({ ...d })), null, 2);
       },
     },
+    {
+      name: 'scrape',
+      description:
+        'Extract structured JSON with a declarative schema in one call. Each key maps to a CSS selector ("h1"), ' +
+        '"selector @attr" ("a.next @href"), "selector []" (all matches), or {selector, attr, all, type: ' +
+        'string|number|integer|boolean|url|html, pattern, default, fields (nested schema per match)}.',
+      parameters: {
+        type: 'object',
+        properties: { schema: { type: 'object', description: 'Output key → field' } },
+        required: ['schema'],
+      },
+      execute: async ({ schema } = {}) => {
+        const page = await getPage();
+        return await page.scrape(schema);
+      },
+    },
+
     {
       name: 'extract',
       description:

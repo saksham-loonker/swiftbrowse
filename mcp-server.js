@@ -21,6 +21,7 @@ import { overNote } from './src/zoom.js';
 import { attachCapture, formatLogs } from './src/capture.js';
 import { parseAllowHosts } from './src/site-lock.js';
 import { env } from './src/env.js';
+import { withTimeout } from './src/with-timeout.js';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -54,6 +55,7 @@ export const TIMEOUTS = {
   scroll: 15000,
   hover: 15000,
   hold: 45000, // up to 30s of holding (HOLD_MAX_MS) plus slack
+  replay: 300000, // a whole recorded flow
   select: 15000,
   drag: 15000,
   tabs: 5000,
@@ -249,14 +251,17 @@ export const TOOL_TIER = {
   browse: 'r', goto: 'r', back: 'r', forward: 'r', reload: 'r', scroll: 'r',
   snapshot: 'r', readable: 'r', screenshot: 'r', pdf: 'r', wait_for: 'r', tabs: 'r',
   capabilities: 'r', assess: 'r', logs: 'r', text: 'r', extract: 'r', links: 'r', table: 'r',
+  scrape: 'r', record_start: 'r', record_stop: 'r', replay: 'rw',
   click: 'rw', type: 'rw', press: 'rw', select: 'rw', drag: 'rw', hover: 'rw', hold: 'rw', switch_engine: 'rw',
   upload: 'rwx', eval: 'rwx',
 };
 
 // MCP annotation hints, classified next to the tier map: read tools whose repeat call is a no-op,
 // and state-changing tools that are still non-destructive.
-const IDEMPOTENT_READS = new Set(['snapshot', 'readable', 'screenshot', 'pdf', 'tabs', 'capabilities', 'wait_for', 'text', 'extract', 'links', 'table']);
+const IDEMPOTENT_READS = new Set(['snapshot', 'readable', 'screenshot', 'pdf', 'tabs', 'capabilities', 'wait_for', 'text', 'extract', 'links', 'table', 'scrape']);
 const NON_DESTRUCTIVE = new Set(['hover', 'switch_engine']);
+// Recording only observes; it changes nothing on the web.
+const OFFLINE_READS = new Set(['capabilities', 'record_start', 'record_stop']);
 
 /** @param {string} name */
 export function toolTier(name) { return TOOL_TIER[name] ?? 'rwx'; }
@@ -283,7 +288,7 @@ function readAccess() {
 /** MCP tool hints derived from the tier: r = read-only; rw/rwx change state (hover and switch_engine non-destructively). */
 function annotationsFor(name) {
   if (toolTier(name) === 'r') {
-    const a = { readOnlyHint: true, openWorldHint: name !== 'capabilities' };
+    const a = { readOnlyHint: true, openWorldHint: !OFFLINE_READS.has(name) };
     if (IDEMPOTENT_READS.has(name)) a.idempotentHint = true;
     return a;
   }
@@ -347,6 +352,33 @@ export const TOOLS = [
   { name: 'links', description: 'List hyperlinks as href/text pairs, excluding javascript and data links.', inputSchema: { type: 'object', properties: {} } },
   { name: 'table', description: 'Extract a table as headers and rows.', inputSchema: { type: 'object', properties: { selector: { type: 'string' } } } },
   {
+    name: 'scrape',
+    description: 'Extract structured JSON from the current page with a declarative schema, in one call. Each key maps to a CSS selector string ("h1"), "selector @attr" for an attribute ("a.next @href"), "selector []" for every match, or an object {selector, attr, all, type: string|number|integer|boolean|url|html, pattern (regex, first group wins), default, fields (nested schema read from each match)}. Example: {"title":"h1","items":{"selector":"li.product","all":true,"fields":{"name":".name","price":{"selector":".price","type":"number"},"url":{"selector":"a","attr":"href","type":"url"}}}}. Prefer this over many extract calls.',
+    inputSchema: { type: 'object', properties: { schema: { type: 'object', description: 'Output key → field (see description).' } }, required: ['schema'] },
+  },
+  {
+    name: 'record_start',
+    description: 'Start recording your actions (goto, click, type, press, select, scroll, back/forward/reload…) as a replayable flow. Elements are stored by role and name, not ref, so the flow survives re-renders. Text typed into password/PIN/card/token fields is never recorded; it becomes a {{placeholder}}.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'record_stop',
+    description: 'Stop recording. Saves the flow as JSON to .swiftbrowse/ and returns the path and the flow. Replay it later with the replay tool or `swiftbrowse replay <file>` — no model needed.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'replay',
+    description: 'Replay a recorded flow in the session browser, re-finding each element by role and name before every step. Stops at the first step that cannot run and names the closest elements. Returns the per-step log.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        flow: { type: 'object', description: 'The flow JSON (from record_stop).' },
+        file: { type: 'string', description: 'Path to a saved flow JSON file, instead of flow.' },
+        vars: { type: 'object', description: 'Values for {{placeholders}} in the flow, e.g. {"password": "…"}.' },
+      },
+    },
+  },
+  {
     name: 'browse',
     description: 'One-shot headless browse — fetches a URL through a real browser (executes JS, injects cookies, dismisses consent, evades bot detection). Only when plain HTTP fetch can\'t render the page. Returns a pruned ARIA snapshot with [ref=N] markers. Stateless — for multi-step interaction use goto.',
     inputSchema: {
@@ -389,6 +421,7 @@ export const TOOLS = [
         settle: { type: 'boolean', description: 'The first snapshot after a goto waits once for the network to go quiet (up to 3s, about 0.5s on a finished page) so late-loading content is in it. Pass false to snapshot immediately. Default: true.' },
         full: { type: 'boolean', description: 'Skip the automatic map: a snapshot over maxChars is saved to a file and only the path is returned (the old behavior). Ignored when within or map is set.' },
         maxChars: { type: 'number', description: 'Max chars to return inline. A larger snapshot is saved to .swiftbrowse/ in full and the map of the page is returned instead (or just the file path with full:true). Default: 30000.' },
+        diff: { type: 'boolean', description: 'Return only what changed since your last snapshot with the same options: `+`/`-` lines, each hunk headed by its nearest unchanged ancestor. Use after click/type to see the effect for a fraction of the tokens. Falls back to the full snapshot after a navigation or when most of the page changed.' },
       },
     },
   },
@@ -650,6 +683,27 @@ async function handleToolCall(name, args) {
       if (name === 'links') return page.links();
       return page.table(args.selector);
     }, TIMEOUTS.snapshot);
+    case 'scrape': return withRetry(async () => (await getPage()).scrape(args.schema), TIMEOUTS.snapshot);
+    case 'record_start': {
+      (await getPage()).startRecording();
+      return 'recording — act as usual, then call record_stop';
+    }
+    case 'record_stop': {
+      const flow = (await getPage()).stopRecording();
+      const file = saveSnapshot(JSON.stringify(flow, null, 2), { prefix: 'flow', ext: 'json' });
+      return `flow with ${flow.steps.length} step(s) saved to ${file}\n${JSON.stringify(flow)}`;
+    }
+    case 'replay': {
+      const flow = args.flow ?? (args.file ? JSON.parse(readFileSync(args.file, 'utf8')) : null);
+      if (!flow) throw new Error('replay needs flow or file');
+      // Upload is rwx: a flow cannot smuggle a file read past a lower tier.
+      if (readAccess().tier !== 'rwx' && flow.steps?.some((s) => s?.action === 'upload')) {
+        throw new Error('this flow uploads files, which needs access tier rwx');
+      }
+      const page = await getPage();
+      const result = await withTimeout(page.replay(flow, { vars: args.vars }), TIMEOUTS.replay, 'replay');
+      return JSON.stringify(result);
+    }
     case 'capabilities': {
       // Introspection only — must NOT launch a browser. Report the configured
       // engine from env; if a page is already connected, attach its live flags.
@@ -718,8 +772,8 @@ async function handleToolCall(name, args) {
       const page = await getPage();
       await settleOnce(page, args.settle);
       const zoomed = args.map || args.within != null;
-      const text = await page.snapshot(args.pruneMode || args.links || zoomed
-        ? { mode: args.pruneMode, links: args.links, map: args.map, within: args.within } : undefined);
+      const text = await page.snapshot(args.pruneMode || args.links || zoomed || args.diff
+        ? { mode: args.pruneMode, links: args.links, map: args.map, within: args.within, diff: args.diff } : undefined);
       const limit = args.maxChars ?? MAX_CHARS_DEFAULT;
       if (text.length > limit) {
         const file = saveSnapshot(text);
