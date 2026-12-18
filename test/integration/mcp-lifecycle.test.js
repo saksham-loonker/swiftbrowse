@@ -78,21 +78,26 @@ async function startServer(env = {}, seed) {
     return { isError: !!r.result?.isError, text: r.result?.content?.[0]?.text ?? '' };
   };
   const stop = async () => {
-    for (const b of ownedBrowsers(child.pid, env.SWIFTBROWSE_ENGINE)) { try { process.kill(b.pid, 'SIGKILL'); } catch {} }
+    // Either engine may be live: switch_engine changes it mid-test.
+    for (const b of [...ownedBrowsers(child.pid, 'chromium'), ...ownedBrowsers(child.pid, 'firefox')]) { try { process.kill(b.pid, 'SIGKILL'); } catch {} }
     child.kill('SIGKILL');
     await sleep(300);
     for (const d of profileDirs(child.pid)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    rmSync(cwd, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   };
   return { pid: child.pid, cwd, call, stop };
 }
 
 let site;
 let siteUrl;
+const siteHits = [];
 const cleanups = [];
 async function withSite() {
   if (site) return;
   site = createServer((req, res) => {
+    siteHits.push(`${req.headers.host.split(':')[0]}${req.url}`);
+    // /redir (asked of `localhost`) bounces to 127.0.0.1: an off-site hop for a localhost-only site lock.
+    if (req.url === '/redir') { res.writeHead(302, { Location: `${siteUrl}/target` }); return res.end(); }
     res.setHeader('content-type', 'text/html');
     // /late adds the awaited text after ~5s (a call that outlives the idle TTL).
     res.end(req.url === '/late'
@@ -104,8 +109,11 @@ async function withSite() {
 }
 
 after(async () => {
-  for (const c of cleanups) await c();
+  // Run every cleanup even if one fails: a server left running keeps this file's process alive.
+  const results = await Promise.allSettled(cleanups.map((c) => c()));
   site?.close();
+  const failed = results.find((r) => r.status === 'rejected');
+  if (failed) throw failed.reason;
 });
 
 async function boot(env) {
@@ -217,5 +225,103 @@ describe('MCP server idle TTL', () => {
 
   it('releases a Firefox browser too', { skip: hasFirefox ? false : 'firefox not installed' }, async () => {
     await idleReleases({ SWIFTBROWSE_ENGINE: 'firefox' }, 'firefox');
+  });
+});
+
+describe('MCP capabilities cookies field', () => {
+  const caps = async (s) => JSON.parse((await s.call('capabilities', {})).text);
+
+  it('is null before a goto, reports the last injection after, null again after idle release', async () => {
+    const s = await boot(IDLE);
+    assert.equal((await caps(s)).cookies, null);
+    assert.equal((await s.call('goto', { url: siteUrl })).isError, false);
+    const c = (await caps(s)).cookies;
+    assert.equal(c.url, siteUrl);
+    assert.equal(typeof c.injected, 'number');
+    assert.ok(Array.isArray(c.cookies) && c.cookies.length === c.injected);
+    for (const e of c.cookies) assert.match(e, /^.+ @ .+\//); // 'name @ domain/path', no value
+    await sleep(6000);
+    assert.equal((await caps(s)).cookies, null, 'released browser leaves no stale report');
+  });
+
+  it('says so under incognito', async () => {
+    const s = await boot({ SWIFTBROWSE_INCOGNITO: '1' });
+    assert.equal((await s.call('goto', { url: siteUrl })).isError, false);
+    assert.deepEqual((await caps(s)).cookies, { url: siteUrl, injected: 0, incognito: true });
+  });
+});
+
+describe('MCP switch_engine', { skip: hasFirefox ? false : 'firefox not installed' }, () => {
+  const caps = async (s) => JSON.parse((await s.call('capabilities', {})).text);
+  const gone = async (pid) => { for (let i = 0; i < 40 && ps().some((r) => r.pid === pid); i++) await sleep(250); return !ps().some((r) => r.pid === pid); };
+
+  it('swaps chromium -> firefox -> chromium; the old browser exits and the new one browses', async () => {
+    const s = await boot();
+    assert.equal((await s.call('goto', { url: siteUrl })).isError, false);
+    assert.equal((await caps(s)).activeEngine, 'chromium');
+    const [chromium] = ownedBrowsers(s.pid);
+    assert.ok(chromium, 'chromium running');
+
+    const sw = await s.call('switch_engine', { engine: 'firefox' });
+    assert.equal(sw.isError, false, sw.text);
+    assert.match(sw.text, /switched to firefox/);
+    const c = await caps(s);
+    assert.equal(c.activeEngine, 'firefox');
+    assert.equal(c.connected, false, 'new browser launches lazily');
+    assert.ok(await gone(chromium.pid), 'old chromium process gone');
+
+    assert.equal((await s.call('goto', { url: siteUrl })).isError, false);
+    const snap = await s.call('snapshot', {});
+    assert.equal(snap.isError, false, snap.text);
+    assert.match(snap.text, /lifecycle fixture/);
+    assert.equal(ownedBrowsers(s.pid, 'firefox').length, 1);
+    assert.equal((await caps(s)).cookies.url, siteUrl);
+
+    const [ff] = ownedBrowsers(s.pid, 'firefox');
+    assert.equal((await s.call('switch_engine', { engine: 'chromium' })).isError, false);
+    assert.ok(await gone(ff.pid), 'old firefox process gone');
+    assert.equal((await caps(s)).activeEngine, 'chromium');
+    assert.equal((await s.call('goto', { url: siteUrl })).isError, false);
+    assert.equal(ownedBrowsers(s.pid).length, 1);
+  });
+
+  it('the site lock survives a switch: the relaunched browser still refuses an off-site redirect', async () => {
+    const s = await boot({ SWIFTBROWSE_ALLOW: 'localhost', SWIFTBROWSE_INCOGNITO: '1' });
+    const local = siteUrl.replace('127.0.0.1', 'localhost');
+    for (const [i, engine] of ['chromium', 'firefox', 'chromium'].entries()) {
+      if (i) assert.equal((await s.call('switch_engine', { engine })).isError, false);
+      assert.equal((await s.call('goto', { url: local })).isError, false, `${engine}: on-site goto works`);
+      const redir = await s.call('goto', { url: `${local}/redir` });
+      assert.match(redir.text, /127\.0\.0\.1 is not in allowHosts/, `${engine}: off-site redirect refused`);
+      assert.equal((await caps(s)).activeEngine, engine);
+    }
+    assert.equal(siteHits.filter((h) => h === '127.0.0.1/target').length, 0, 'off-site document never reached the server');
+  });
+
+  it('the same engine is a no-op that leaves the browser alone', async () => {
+    const s = await boot();
+    await s.call('goto', { url: siteUrl });
+    const [before] = ownedBrowsers(s.pid);
+    const sw = await s.call('switch_engine', { engine: 'chromium' });
+    assert.equal(sw.isError, false);
+    assert.match(sw.text, /already on chromium/);
+    assert.equal(ownedBrowsers(s.pid)[0].pid, before.pid);
+    assert.equal((await s.call('switch_engine', { engine: 'netscape' })).isError, true);
+  });
+
+  it('a switch during a launch in flight closes that browser instead of leaking it', async () => {
+    const s = await boot();
+    const first = s.call('goto', { url: siteUrl }); // starts the chromium launch
+    await sleep(150);
+    const sw = await s.call('switch_engine', { engine: 'firefox' });
+    assert.equal(sw.isError, false, sw.text);
+    await first; // the call may fail or retry on the new engine; the chromium it launched must not survive
+    for (let i = 0; i < 40 && (ownedBrowsers(s.pid).length || profileDirs(s.pid).length); i++) await sleep(250);
+    assert.equal(ownedBrowsers(s.pid).length, 0, 'stale chromium closed');
+    assert.deepEqual(profileDirs(s.pid), [], 'stale profile dir removed');
+    assert.equal((await caps(s)).activeEngine, 'firefox');
+    assert.equal((await s.call('goto', { url: siteUrl })).isError, false);
+    assert.equal(ownedBrowsers(s.pid, 'firefox').length, 1);
+    assert.equal(ownedBrowsers(s.pid).length, 0, 'still no chromium');
   });
 });

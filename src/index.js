@@ -19,7 +19,10 @@ import { createFirefoxPage } from './firefox-page.js';
 import { formatTree } from './aria.js';
 import { authenticate } from './auth.js';
 import { prune as pruneTree } from './prune.js';
-import { click as cdpClick, type as cdpType, scroll as cdpScroll, press as cdpPress, hover as cdpHover, select as cdpSelect, drag as cdpDrag, upload as cdpUpload } from './interact.js';
+import { dataSnapshot, stripLegend } from './data.js';
+import { annotateLinks } from './links.js';
+import { parseWithin, zoomSnapshot } from './zoom.js';
+import { click as cdpClick, type as cdpType, scroll as cdpScroll, press as cdpPress, hover as cdpHover, hold as cdpHold, select as cdpSelect, drag as cdpDrag, upload as cdpUpload } from './interact.js';
 import { dismissConsent } from './consent.js';
 import { applyStealth } from './stealth.js';
 import { applyFirefoxStealth } from './stealth-firefox.js';
@@ -27,10 +30,14 @@ import { applyFirefoxBlocklist } from './blocklist-firefox.js';
 import { resolveBlocklistPatterns } from './blocklist.js';
 import { waitForNetworkIdle } from './network-idle.js';
 import { decideDialog, dialogLogEntry } from './dialog.js';
-import { isChallengePage } from './challenge.js';
+import { isChallengePage, BOT_WARNING } from './challenge.js';
+import { normRef } from './ref.js';
 import { withTimeout } from './with-timeout.js';
 import { readable as extractReadable } from './readable.js';
+import { navFailed, navBlocked, httpWarning, newTabNote, mitigation } from './navigation.js';
+import { createSiteLock, applySiteLockCDP } from './site-lock.js';
 import { normalizeUrl, assertNavigable, assertUploadAllowed } from './url-guard.js';
+import { clientSwapped } from './client-swap.js';
 import { join as pathJoin } from 'node:path';
 import { chmodSync, rmSync } from 'node:fs';
 import { createScrapingTools } from './scrape.js';
@@ -62,7 +69,10 @@ import { createScrapingTools } from './scrape.js';
  * @param {string|{width: number, height: number}} [opts.viewport] - Viewport dimensions.
  * @param {string} [opts.browser] - Source browser for cookie extraction.
  * @param {boolean} [opts.consent=true] - Auto-dismiss cookie consent dialogs.
- * @param {'act'|'browse'|'navigate'|'full'|'read'} [opts.pruneMode='act'] - Pruning mode.
+ * @param {'act'|'browse'|'navigate'|'full'|'read'|'data'} [opts.pruneMode='act'] - Pruning mode.
+ * @param {boolean} [opts.links=false] - Show link URLs: `link "name" <url> [ref=N]`.
+ * @param {string[]} [opts.allowHosts] - Site lock: top-level navigations to hosts outside
+ *   this list reject with NAV_BLOCKED. Entries are `host` or `*.host`.
  * @param {'chromium'|'firefox'} [opts.engine] - Browser engine. Auto-detected when omitted.
  * @param {number} [opts.port] - Attach to an existing Chromium debug port.
  * @returns {Promise<string>} ARIA snapshot text
@@ -70,13 +80,15 @@ import { createScrapingTools } from './scrape.js';
 export async function browse(url, opts = {}) {
   url = normalizeUrl(url);
   assertNavigable(url, opts);
+  // Refuse a locked-out URL before spending a browser launch on it.
+  if (opts.allowHosts) createSiteLock(opts.allowHosts).assertAllowed(url);
   const page = await connect(opts);
   try {
     if (!opts.incognito && opts.cookies !== false && /^https?:/i.test(url)) {
       try { await page.injectCookies(url, { browser: opts.browser }); } catch { /* Public pages work without a local cookie store. */ }
     }
     await page.goto(url, opts.timeout ?? 30000);
-    return await page.snapshot(opts.prune === false ? false : { mode: opts.pruneMode || 'act' });
+    return await page.snapshot(opts.prune === false ? false : { mode: opts.pruneMode || 'act', links: opts.links });
   } finally {
     await page.close();
   }
@@ -123,9 +135,26 @@ export async function browse(url, opts = {}) {
 /** @typedef {NonNullable<Parameters<typeof connect>[0]>} ConnectOptions */
 
 /**
+ * What `goto()` resolves to: the final URL (after redirects) and the main
+ * document's HTTP status (0 when no HTTP response was observed, e.g. an aborted navigation).
+ * Network failures reject with an Error whose `code` is 'NAV_FAILED' and
+ * `reason` the browser's raw error string.
+ * @typedef {import('./navigation.js').NavigationOutcome} NavigationOutcome
+ */
+
+/**
  * Options for `page.snapshot()`. Pass `false` instead of an object to skip
  * pruning and return the raw ARIA tree.
- * @typedef {{ mode?: 'act'|'browse'|'navigate'|'full'|'read' }} SnapshotOptions
+ * `links: true` adds each link's absolute URL after its name (default off,
+ * or the `connect({ links })` default).
+ * `map: true` returns an outline of the page's big boxes (ref + size) instead of
+ * content. `within` zooms the snapshot to one box, or several (an array, output
+ * in page order): a ref from the map, a role (`'table'`), role + accessible name
+ * (`'list "Issues"'`) or an unnamed box by the heading before it
+ * (`'list after "Other flights"'`). Any `mode` and `links` apply inside a zoom,
+ * where the box is the whole page. Two or more matches return the map with the
+ * matches marked; none, or a ref that is gone, throws. `within` wins over `map`.
+ * @typedef {{ mode?: 'act'|'browse'|'navigate'|'full'|'read'|'data', links?: boolean, map?: boolean, within?: string|number|Array<string|number> }} SnapshotOptions
  */
 
 /**
@@ -207,7 +236,13 @@ export function resolveEngine(opts, probe) {
  * @param {boolean} [opts.incognito=false] - Clean, unauthenticated session:
  *   skip storageState loading and make injectCookies() a no-op, so no auth
  *   ever enters the session even if a caller injects unconditionally.
- * @param {'act'|'browse'|'navigate'|'full'|'read'} [opts.pruneMode='act'] - Pruning mode.
+ * @param {'act'|'browse'|'navigate'|'full'|'read'|'data'} [opts.pruneMode='act'] - Pruning mode.
+ * @param {boolean} [opts.links=false] - Default for `snapshot({ links })`: show link URLs.
+ * @param {string[]} [opts.allowHosts] - Site lock: top-level navigations (goto, redirects,
+ *   clicked links, JS jumps, popups) to hosts outside this list are refused and the page
+ *   stays put. Entries are `host` or `*.host` (strict subdomains). goto() rejects with
+ *   NAV_BLOCKED; in-page blocks add a `[blocked navigation to <host>]` line to the next
+ *   snapshot. Subresources, iframes and WebSocket are not locked. Not allowed with `port`.
  * @param {'chromium'|'firefox'} [opts.engine='chromium'] - Browser engine.
  *   'firefox' drives over WebDriver BiDi (a separate transport / page object);
  *   'chromium' (default) uses CDP.
@@ -242,6 +277,12 @@ export async function connect(opts = {}) {
 
   const mode = opts.mode || 'headless';
   const attachMode = !!opts.port;
+  // Validate before launching anything. Attach mode is refused: the lock is a
+  // browser-level intercept that would reach the user's own tabs.
+  if (opts.allowHosts && attachMode) {
+    throw new Error('allowHosts is not supported in attach mode (port): the site lock is browser-wide and would affect your own tabs');
+  }
+  const lock = opts.allowHosts ? createSiteLock(opts.allowHosts) : null;
   // Incognito: run a clean, unauthenticated session. Skips storageState loading
   // and neuters injectCookies() so no auth ever enters the session — even when
   // a caller (MCP goto, daemon) calls injectCookies() unconditionally. The
@@ -275,6 +316,7 @@ export async function connect(opts = {}) {
     browser = await launch(launchOpts);
     cdp = await createCDP(browser.wsUrl);
   }
+  if (lock) await applySiteLockCDP(cdp, lock);
 
   // In attach mode we don't know (and shouldn't assume) the user's headed/
   // headless state — treat it as headed so stealth patches are skipped
@@ -291,7 +333,76 @@ export async function connect(opts = {}) {
   };
   let page = await createPage(cdp, !currentlyHeaded, pageOpts);
   let refMap = new Map();
+  // Ref numbering for the current document: a DOM node keeps its number across snapshots and a
+  // number is never reused (see ariaTree). Replaced whenever refMap is, i.e. on any navigation.
+  let refState = newRefState();
+  // Main-document identity (navKey) when the current refs were handed out; read again
+  // fresh at every ref use, so a click/press that navigated to a new document kills them.
+  let refDoc = null;
   let botBlocked = false;
+  // Outcome of the latest goto() ({url, status}); null before any goto.
+  /** @type {NavigationOutcome|null} */
+  let lastNavigation = null;
+  // Set when the consent pass after the latest goto() found nothing: the first
+  // snapshot() re-checks once, since some CMPs (Google Funding Choices) render
+  // their dialog 1-3s after load. Holds the document identity (tab + main-frame
+  // loaderId) the goto landed on, so a snapshot of any other document (click,
+  // redirect, switchTab) never re-checks. loaderId changes on every
+  // cross-document navigation but not on pushState/replaceState/hash change.
+  // Null when no re-check is pending.
+  // Also set in attach mode (goto() runs consent there too).
+  let consentRecheck = null;
+  async function navKey() {
+    try {
+      const { frameTree } = await page.session.send('Page.getFrameTree');
+      return `${page.targetId}:${frameTree.frame.loaderId}`;
+    } catch { return null; }
+  }
+
+  function resetRefs() { refMap = new Map(); refState = newRefState(); }
+
+  /** Resolve a ref from the last snapshot; throws when the document it belongs to is gone. */
+  async function refEntry(ref) {
+    const entry = refMap.get(normRef(ref));
+    if (!entry) throw new Error(`No element found for ref "${ref}" — that element is no longer on the page (or the ref is wrong); take a fresh snapshot`);
+    if (refDoc) {
+      const now = await navKey();
+      if (now && now !== refDoc) {
+        resetRefs(); refDoc = null;
+        throw new Error(`No element found for ref "${ref}" — the page navigated since the snapshot that gave it; take a fresh snapshot`);
+      }
+    }
+    return entry;
+  }
+
+  /** Run an action on a ref's node; a node CDP reports as gone becomes the clear "no longer on the page" error. */
+  async function onRef(ref, fn) {
+    const entry = await refEntry(ref);
+    try { return await fn(entry); } catch (err) {
+      if (/detached from document|Could not find node|No node with given id|Node with given id/.test(err?.message)) {
+        throw new Error(`No element found for ref "${ref}" — that element is no longer on the page; take a fresh snapshot`);
+      }
+      throw err;
+    }
+  }
+
+  // A consent accept that navigates (a form submit, Google's consent.google.com) lands on
+  // the real page: report that document in lastNavigation, not the interstitial's.
+  async function dismissConsentTracked() {
+    const docs = [];
+    let off = () => {};
+    try {
+      const { frameTree } = await page.session.send('Page.getFrameTree');
+      off = page.session.on('Network.responseReceived', (p) => {
+        if (p.type === 'Document' && p.frameId === frameTree.frame.id) docs.push(p);
+      });
+    } catch { /* no tracking; dismissal itself still runs */ }
+    try { return await dismissConsent(page.session); } finally {
+      off();
+      const last = docs.pop();
+      if (last) lastNavigation = { url: last.response.url, status: last.response.status };
+    }
+  }
 
   // Suppress permission prompts. Skipped in attach mode — Browser.setPermission
   // is browser-wide (no origin scope here), so flipping permissions to denied
@@ -319,13 +430,12 @@ export async function connect(opts = {}) {
   // arrived. In attach mode we don't change the user's running browser's
   // download dir — they almost certainly have an existing preference.
   const downloads = [];
-  let ownedDownloadDir = null;
   if (!attachMode) {
     let downloadPath = opts.downloadPath;
     if (!downloadPath) {
       const { mkdtempSync } = await import('node:fs');
       const { tmpdir } = await import('node:os');
-      ownedDownloadDir = mkdtempSync(pathJoin(tmpdir(), 'swiftbrowse-dl-'));
+      ownedDownloadDir = mkdtempSync(pathJoin(tmpdir(), `swiftbrowse-dl-${process.pid}-`));
       downloadPath = ownedDownloadDir;
     }
     // Register listeners BEFORE sending setDownloadBehavior so no
@@ -390,15 +500,50 @@ export async function connect(opts = {}) {
   }
   setupDialogHandler(page.session);
 
-  return {
+  // Tabs the caller can address. A launched browser starts with one stray
+  // about:blank page the library never uses; it is excluded (by targetId,
+  // recorded in createPage) so tabs() and switchTab() share one list. In
+  // attach mode nothing is hidden: every tab is the user's own.
+  const pageTabs = async () => {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    const stray = attachMode ? null : strayBlanks.get(cdp);
+    return targetInfos.filter((t) => t.type === 'page' && !stray?.has(t.targetId));
+  };
+
+  // Tabs this page opened (target=_blank, window.open) that no snapshot has reported yet.
+  // Discovery is read-only, so it is also safe in attach mode.
+  let openedTabs = [];
+  function watchOpenedTabs() {
+    openedTabs = [];
+    cdp.on('Target.targetCreated', ({ targetInfo: t }) => {
+      if (t.type === 'page' && t.openerId === page.targetId) openedTabs.push(t.targetId);
+    });
+    return cdp.send('Target.setDiscoverTargets', { discover: true });
+  }
+  await watchOpenedTabs();
+  async function takeOpenedNote() {
+    const ids = openedTabs;
+    openedTabs = [];
+    if (!ids.length) return '';
+    const tabs = await pageTabs();
+    return ids.map((id) => {
+      const i = tabs.findIndex((t) => t.targetId === id);
+      return i < 0 ? '' : newTabNote(tabs[i].url, i);
+    }).join('');
+  }
+
+  const api = {
     async goto(url, timeout = 30000) {
       url = normalizeUrl(url);
       assertNavigable(url, urlGuard);
+      lock?.assertAllowed(url);
       // Refs from the previous page are about to become invalid — clear
       // before navigating so a stale click(ref) errors clearly instead of
       // silently resolving to whatever backendNodeId happens to still be in
       // the map.
-      refMap = new Map();
+      resetRefs();
+      consentRecheck = null; // a throwing navigate() must not leave the old page's flag
+      lastNavigation = null;
       // Switch back to headless if we fell back to headed previously.
       // Not in attach mode — we never own the browser there, so there's
       // nothing to rewind.
@@ -409,20 +554,24 @@ export async function connect(opts = {}) {
 
         browser = await launch(launchOpts);
         cdp = await createCDP(browser.wsUrl);
+        if (lock) await applySiteLockCDP(cdp, lock);
         page = await createPage(cdp, true, pageOpts);
+        await watchOpenedTabs();
         setupDialogHandler(page.session);
         await suppressPermissions(cdp);
         currentlyHeaded = false;
+        await clientSwapped(api); // listeners (capture) must be on the new session before navigate
       }
 
-      await navigate(page, url, timeout);
+      lastNavigation = await navigate(page, url, timeout, lock);
       if (opts.consent !== false) {
-        await dismissConsent(page.session);
+        const dismissed = await dismissConsentTracked();
+        if (!dismissed) consentRecheck = await navKey();
       }
 
       // Check for bot challenge
       const { tree, nodeCount } = await ariaTree(page);
-      botBlocked = isChallengePage(tree, nodeCount);
+      botBlocked = isChallengePage(tree, nodeCount, lastNavigation || {});
 
       // Hybrid fallback: if bot-blocked, retry with headed browser.
       // Suppressed in attach mode — we can't tear down the user's running
@@ -435,38 +584,45 @@ export async function connect(opts = {}) {
         try {
           browser = await launch({ ...launchOpts, headed: true });
           cdp = await createCDP(browser.wsUrl);
+          if (lock) await applySiteLockCDP(cdp, lock);
           page = await createPage(cdp, false, pageOpts);
+          await watchOpenedTabs(); // the new connection has no listener yet
           setupDialogHandler(page.session);
           await suppressPermissions(cdp);
-          await navigate(page, url, timeout);
-          if (opts.consent !== false) await dismissConsent(page.session);
+          await clientSwapped(api);
+          lastNavigation = await navigate(page, url, timeout, lock);
+          consentRecheck = null;
+          if (opts.consent !== false && !(await dismissConsentTracked())) {
+            consentRecheck = await navKey();
+          }
 
           // Re-check after headed fallback
           const after = await ariaTree(page);
-          botBlocked = isChallengePage(after.tree, after.nodeCount);
+          botBlocked = isChallengePage(after.tree, after.nodeCount, lastNavigation || {});
           currentlyHeaded = true;
         } catch {
           // Headed launch failed (no display?) — keep headless result, botBlocked stays true
         }
       }
+      return /** @type {import('./navigation.js').NavigationOutcome} */ (lastNavigation); // set by the navigate above
     },
 
     async goBack() {
       const { currentIndex, entries } = await page.session.send('Page.getNavigationHistory');
       if (currentIndex <= 0) throw new Error('No previous page in history');
-      const loadPromise = page.session.once('Page.loadEventFired', 30000);
-      await page.session.send('Page.navigateToHistoryEntry', { entryId: entries[currentIndex - 1].id });
-      try { await loadPromise; } catch { await new Promise((r) => setTimeout(r, 500)); }
-      refMap = new Map(); // refs from the previous page are now invalid
+      await traverse(page, entries[currentIndex - 1].id);
+      resetRefs(); // refs from the previous page are now invalid
+      consentRecheck = null;
+      lastNavigation = null; // no outcome is known for the history entry we landed on
     },
 
     async goForward() {
       const { currentIndex, entries } = await page.session.send('Page.getNavigationHistory');
       if (currentIndex >= entries.length - 1) throw new Error('No next page in history');
-      const loadPromise = page.session.once('Page.loadEventFired', 30000);
-      await page.session.send('Page.navigateToHistoryEntry', { entryId: entries[currentIndex + 1].id });
-      try { await loadPromise; } catch { await new Promise((r) => setTimeout(r, 500)); }
-      refMap = new Map();
+      await traverse(page, entries[currentIndex + 1].id);
+      resetRefs();
+      consentRecheck = null;
+      lastNavigation = null;
     },
 
     async reload(reloadOpts = {}) {
@@ -476,7 +632,9 @@ export async function connect(opts = {}) {
         ignoreCache: !!reloadOpts.ignoreCache,
       });
       try { await loadPromise; } catch { await new Promise((r) => setTimeout(r, 500)); }
-      refMap = new Map(); // refs from the pre-reload page are invalid
+      resetRefs(); // refs from the pre-reload page are invalid
+      consentRecheck = null;
+      lastNavigation = null; // the reload's status is not read; don't keep the old one
     },
 
     /** @param {string} url @param {CookieOptions} [cookieOpts] */
@@ -489,17 +647,49 @@ export async function connect(opts = {}) {
 
     /** @param {SnapshotOptions|false} [pruneOpts] */
     async snapshot(pruneOpts = {}) {
-      const result = await ariaTree(page);
+      if (consentRecheck) {
+        const key = consentRecheck;
+        consentRecheck = null; // once per navigation
+        // Only if we are still on the document the goto landed on.
+        if (key === await navKey()) {
+          try { await dismissConsentTracked(); } catch { /* best-effort */ }
+        }
+      }
+      // a navigation since the last snapshot leaves nothing for a `within` ref to name
+      const prevRefMap = refDoc && (await navKey() ?? refDoc) !== refDoc ? new Map() : refMap;
+      const docBefore = await navKey(); // before the tree: a navigation mid-build leaves the refs stale, not live
+      if (refDoc && docBefore !== refDoc) refState = newRefState(); // a new document starts numbering over
+      const result = await ariaTree(page, refState);
       refMap = result.refMap;
+      refDoc = docBefore;
       const raw = formatTree(result.tree);
       const { currentIndex, entries } = await page.session.send('Page.getNavigationHistory');
       const pageUrl = entries[currentIndex]?.url || '';
-      const warn = botBlocked ? '[BOT CHALLENGE DETECTED — page content may be incomplete or blocked]\n' : '';
-      if (pruneOpts === false) return `url: ${pageUrl}\n` + warn + raw;
-      const mode = pruneOpts?.mode || 'act';
-      const pruned = pruneTree(result.tree, { mode });
-      const out = formatTree(pruned);
-      const stats = `url: ${pageUrl}\n${raw.length.toLocaleString()} chars → ${out.length.toLocaleString()} chars (${Math.round((1 - out.length / raw.length) * 100)}% pruned)`;
+      // Recompute from the tree just built. cf-mitigated is a goto-time signal only: a challenge that solves itself in place leaves it stale.
+      botBlocked = isChallengePage(result.tree, result.nodeCount);
+      const warn = (botBlocked ? BOT_WARNING : '')
+        + httpWarning(lastNavigation?.status) + (lock?.takeNotes(page.targetId) ?? '') + await takeOpenedNote();
+      const links = !!((pruneOpts || undefined)?.links ?? opts.links);
+      const tree = links ? annotateLinks(result.tree, pageUrl) : result.tree;
+      if (pruneOpts === false) return `url: ${pageUrl}\n` + warn + (links ? formatTree(tree) : raw);
+      const mode = pruneOpts?.mode || opts.pruneMode || 'act';
+      if (pruneOpts?.map || pruneOpts?.within != null) {
+        // A ref names a node of the previous snapshot: find it again by its backend node.
+        const selectors = pruneOpts.within != null ? parseWithin(pruneOpts.within) : undefined;
+        const refNodes = new Map();
+        for (const s of selectors || []) {
+          if (!s.ref) continue;
+          const old = prevRefMap.get(s.ref);
+          if (!old) throw new Error(`within: ref ${s.ref} is not in the last snapshot (refs stay the same within a page and reset on navigation) — take a fresh ref from snapshot({ map: true })`);
+          const now = [...result.refMap].find(([, e]) => e.session === old.session && e.backendNodeId === old.backendNodeId);
+          if (!now) throw new Error(`within: the element behind ref ${s.ref} is no longer on the page — take a fresh ref from snapshot({ map: true })`);
+          refNodes.set(s.ref, now[0]);
+        }
+        return zoomSnapshot(tree, { head: `url: ${pageUrl}\n` + warn, map: true, selectors, refNodes, mode, links });
+      }
+      const out = mode === 'data' ? dataSnapshot(tree, { links }) : formatTree(pruneTree(tree, { mode, links }));
+      const sized = stripLegend(out); // the legend is not content
+      const stats = `url: ${pageUrl}\n${raw.length.toLocaleString()} chars → ${sized.length.toLocaleString()} chars (${Math.round((1 - sized.length / raw.length) * 100)}% pruned)`;
       const hint = (mode === 'act' && raw.length > 5000 && out.length < 500 && out.length < raw.length * 0.05)
         ? `hint: act mode dropped most of the page — retry with pruneMode='read' for paragraphs and long text\n`
         : '';
@@ -511,7 +701,11 @@ export async function connect(opts = {}) {
     // See readable.js for why this never hard-gates on article detection.
     ...createScrapingTools(async expression => {
       const { result, exceptionDetails } = await page.session.send('Runtime.evaluate', { expression, returnByValue: true });
-      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description || exceptionDetails.text);
+      if (exceptionDetails) {
+        // First line only, without the in-page stack or the "Error: " prefix.
+        const desc = exceptionDetails.exception?.description || exceptionDetails.text || 'evaluation failed';
+        throw new Error(desc.split('\n')[0].replace(/^Error: /, ''));
+      }
       return result?.value;
     }),
 
@@ -520,16 +714,21 @@ export async function connect(opts = {}) {
     },
 
     async click(ref) {
-      const entry = refMap.get(ref);
-      if (!entry) throw new Error(`No element found for ref "${ref}"`);
-      await cdpClick(entry.session, entry.backendNodeId);
+      await onRef(ref, (e) => cdpClick(e.session, e.backendNodeId));
     },
 
-    /** @param {string} ref @param {string} text @param {TypeOptions} [typeOpts] */
+    /**
+     * Press and hold the element for `ms` (default 10s) then release: for
+     * "Press & Hold" bot challenges. Plain press, no motion curve.
+     * @param {string|number} ref @param {number} [ms=10000]
+     */
+    async hold(ref, ms = 10000) {
+      await onRef(ref, (e) => cdpHold(e.session, e.backendNodeId, ms));
+    },
+
+    /** @param {string|number} ref @param {string} text @param {TypeOptions} [typeOpts] */
     async type(ref, text, typeOpts = {}) {
-      const entry = refMap.get(ref);
-      if (!entry) throw new Error(`No element found for ref "${ref}"`);
-      await cdpType(entry.session, entry.backendNodeId, text, typeOpts);
+      await onRef(ref, (e) => cdpType(e.session, e.backendNodeId, text, typeOpts));
     },
 
     async scroll(deltaY) {
@@ -541,22 +740,18 @@ export async function connect(opts = {}) {
     },
 
     async hover(ref) {
-      const entry = refMap.get(ref);
-      if (!entry) throw new Error(`No element found for ref "${ref}"`);
-      await cdpHover(entry.session, entry.backendNodeId);
+      await onRef(ref, (e) => cdpHover(e.session, e.backendNodeId));
     },
 
     async select(ref, value) {
-      const entry = refMap.get(ref);
-      if (!entry) throw new Error(`No element found for ref "${ref}"`);
-      await cdpSelect(entry.session, entry.backendNodeId, value);
+      await onRef(ref, (e) => cdpSelect(e.session, e.backendNodeId, value));
     },
 
     async drag(fromRef, toRef) {
-      const from = refMap.get(fromRef);
-      const to = refMap.get(toRef);
-      if (!from) throw new Error(`No element found for ref "${fromRef}"`);
-      if (!to) throw new Error(`No element found for ref "${toRef}"`);
+      // Probe each node on its own so a gone one is named by its own ref.
+      const probe = (e) => e.session.send('DOM.scrollIntoViewIfNeeded', { backendNodeId: e.backendNodeId });
+      const from = await onRef(fromRef, (e) => probe(e).then(() => e));
+      const to = await onRef(toRef, (e) => probe(e).then(() => e));
       // Drag across different frames isn't physically meaningful — bail
       // rather than mix sessions and produce nonsense coordinates.
       if (from.session !== to.session) {
@@ -566,13 +761,13 @@ export async function connect(opts = {}) {
     },
 
     async upload(ref, files) {
-      const entry = refMap.get(ref);
-      if (!entry) throw new Error(`No element found for ref "${ref}"`);
       // Upload sandbox: when uploadDir is set, every path must resolve
       // (symlinks included, via realpath) inside it. Stops a prompt-injected
       // agent from attaching ~/.ssh/id_rsa or other arbitrary local files.
-      assertUploadAllowed(files, uploadDir);
-      await cdpUpload(entry.session, entry.backendNodeId, files);
+      await onRef(ref, (e) => {
+        assertUploadAllowed(files, uploadDir);
+        return cdpUpload(e.session, e.backendNodeId, files);
+      });
     },
 
     async pdf(pdfOpts = {}) {
@@ -584,15 +779,12 @@ export async function connect(opts = {}) {
     },
 
     async tabs() {
-      const { targetInfos } = await cdp.send('Target.getTargets');
-      return targetInfos
-        .filter((t) => t.type === 'page')
+      return (await pageTabs())
         .map((t, i) => ({ index: i, url: t.url, title: t.title, targetId: t.targetId }));
     },
 
     async switchTab(index) {
-      const { targetInfos } = await cdp.send('Target.getTargets');
-      const pages = targetInfos.filter((t) => t.type === 'page');
+      const pages = await pageTabs();
       if (index < 0 || index >= pages.length) throw new Error(`Tab index ${index} out of range (0-${pages.length - 1})`);
       const target = pages[index];
       await cdp.send('Target.activateTarget', { targetId: target.targetId });
@@ -602,9 +794,11 @@ export async function connect(opts = {}) {
       // snapshot/click/type/etc. operate on the new tab.
       const oldSessionId = page.sessionId;
       page = await attachToExistingTarget(cdp, target.targetId, pageOpts);
-      refMap = new Map(); // refs from the previous tab are no longer valid
+      resetRefs(); // refs from the previous tab are no longer valid
+      lastNavigation = null; // the outcome belonged to the tab we left
       setupDialogHandler(page.session);
       try { await cdp.send('Target.detachFromTarget', { sessionId: oldSessionId }); } catch {}
+      await clientSwapped(api);
     },
 
     async waitFor(waitOpts = {}) {
@@ -647,6 +841,8 @@ export async function connect(opts = {}) {
     },
 
     get botBlocked() { return botBlocked; },
+    /** Outcome of the latest goto(): `{url, status}`, or null before any goto. */
+    get lastNavigation() { return lastNavigation; },
 
     /** @type {'chromium'} Engine driving this session (see also `capabilities`) */
     engine: 'chromium',
@@ -732,14 +928,16 @@ export async function connect(opts = {}) {
       let tabBotBlocked = false;
       return {
         async goto(url, timeout = 30000) {
-      url = normalizeUrl(url);
+          url = normalizeUrl(url);
           assertNavigable(url, urlGuard);
-          await navigate(tab, url, timeout);
+          lock?.assertAllowed(url);
+          const outcome = await navigate(tab, url, timeout, lock);
           if (opts.consent !== false) {
             await dismissConsent(tab.session);
           }
           const { tree, nodeCount } = await ariaTree(tab);
-          tabBotBlocked = isChallengePage(tree, nodeCount);
+          tabBotBlocked = isChallengePage(tree, nodeCount, outcome);
+          return outcome;
         },
         get botBlocked() { return tabBotBlocked; },
         /** @param {string} url @param {CookieOptions} [cookieOpts] */
@@ -776,6 +974,7 @@ export async function connect(opts = {}) {
       }
     },
   };
+    return api;
   } catch (err) {
     try { cdp?.close(); } catch {}
     await cleanupBrowser(browser);
@@ -827,10 +1026,11 @@ async function suppressPermissions(cdp) {
  * v0.16.0. Still Firefox-limited: `reload({ignoreCache})` (upstream BiDi gap).
  * The navigation guard (`allowLocalUrls`/`blockPrivateNetwork`), `uploadDir`
  * sandbox, `incognito`, `proxy`, `viewport`, and `pruneMode` all apply.
- * @param {object} opts - connect() options ({ mode, proxy, binary, viewport, pruneMode, urlGuard, uploadDir, incognito, downloadPath, blockAds, blockUrls })
+ * @param {object} opts - connect() options ({ mode, proxy, binary, viewport, pruneMode, urlGuard, uploadDir, incognito, downloadPath, blockAds, blockUrls, allowHosts })
  */
 async function connectFirefox(opts) {
   const hybrid = opts.mode === 'hybrid';
+  const lock = opts.allowHosts ? createSiteLock(opts.allowHosts) : null; // validates before any launch
   const blockOpts = {
     blockAds: opts.blockAds !== undefined ? opts.blockAds : true,
     blockUrls: opts.blockUrls,
@@ -844,7 +1044,7 @@ async function connectFirefox(opts) {
   if (!downloadDir) {
     const { mkdtempSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
-    ownedDownloadDir = mkdtempSync(pathJoin(tmpdir(), 'swiftbrowse-ff-dl-'));
+    ownedDownloadDir = mkdtempSync(pathJoin(tmpdir(), `swiftbrowse-ff-dl-${process.pid}-`));
     downloadDir = ownedDownloadDir;
   }
 
@@ -861,7 +1061,7 @@ async function connectFirefox(opts) {
     try {
     bidi = await createBiDi(browser.wsUrl);
     if (!headed) await applyFirefoxStealth(bidi);
-    await applyFirefoxBlocklist(bidi, blockOpts);
+    await applyFirefoxBlocklist(bidi, blockOpts, lock);
     const { contexts } = await bidi.send('browsingContext.getTree', {});
     return { browser, bidi, topContext: contexts[0].context };
     } catch (err) {
@@ -897,8 +1097,10 @@ async function connectFirefox(opts) {
   try {
   page = await createFirefoxPage(bidi, {
     pruneMode: opts.pruneMode,
+    links: opts.links,
     urlGuard: { allowLocalUrls: opts.allowLocalUrls, blockPrivateNetwork: opts.blockPrivateNetwork },
     uploadDir: opts.uploadDir || null,
+    siteLock: lock,
     incognito: !!opts.incognito,
     consent: opts.consent,
     hybrid,
@@ -931,12 +1133,21 @@ async function connectFirefox(opts) {
   return page;
 }
 
+const strayBlanks = new WeakMap(); // cdp client -> page targetIds that predate our first page
+
 /**
  * Create a new page target and return a session-scoped handle.
  * @param {object} cdp - CDP client
  * @param {boolean} [stealth=false] - Apply stealth patches (headless only)
  */
 async function createPage(cdp, stealth = false, pageOpts = {}) {
+  // First page of this browser connection: whatever page targets already
+  // exist (the launch's stray about:blank, or the user's tabs in attach mode,
+  // where the caller ignores this) are not ours.
+  if (!strayBlanks.has(cdp)) {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    strayBlanks.set(cdp, new Set(targetInfos.filter((t) => t.type === 'page').map((t) => t.targetId)));
+  }
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', {
     targetId,
@@ -987,33 +1198,38 @@ async function createPage(cdp, stealth = false, pageOpts = {}) {
 async function attachFrameTracking(cdp, mainSession) {
   const framesByFrameId = new Map();
 
-  mainSession.on('Target.attachedToTarget', async (params) => {
-    if (params.targetInfo?.type !== 'iframe') return;
-    const childSessionId = params.sessionId;
-    const childSession = cdp.session(childSessionId);
-    // For OOPIF, targetId === frameId — see CDP Target domain docs.
-    const frameId = params.targetInfo.targetId;
-    framesByFrameId.set(frameId, { session: childSession, sessionId: childSessionId, targetId: frameId });
-    // Enable domains on the child so we can read its AX tree.
-    // Recursively auto-attach so nested OOPIF iframes also get sessions.
-    try { await childSession.send('Page.enable'); } catch {}
-    try { await childSession.send('DOM.enable'); } catch {}
-    try {
-      await childSession.send('Target.setAutoAttach', {
-        autoAttach: true, flatten: true, waitForDebuggerOnStart: false,
-      });
-    } catch {}
-    try { await childSession.send('Runtime.runIfWaitingForDebugger'); } catch {}
-  });
+  // With flatten:true, a session's attach/detach events arrive on THAT session,
+  // so every child session must be tracked too or nested OOPIFs go unseen.
+  const track = (sess) => {
+    sess.on('Target.attachedToTarget', async (params) => {
+      if (params.targetInfo?.type !== 'iframe') return;
+      const childSessionId = params.sessionId;
+      const childSession = cdp.session(childSessionId);
+      // For OOPIF, targetId === frameId — see CDP Target domain docs.
+      const frameId = params.targetInfo.targetId;
+      framesByFrameId.set(frameId, { session: childSession, sessionId: childSessionId, targetId: frameId });
+      track(childSession);
+      // Enable domains on the child so we can read its AX tree.
+      try { await childSession.send('Page.enable'); } catch {}
+      try { await childSession.send('DOM.enable'); } catch {}
+      try {
+        await childSession.send('Target.setAutoAttach', {
+          autoAttach: true, flatten: true, waitForDebuggerOnStart: false,
+        });
+      } catch {}
+      try { await childSession.send('Runtime.runIfWaitingForDebugger'); } catch {}
+    });
 
-  mainSession.on('Target.detachedFromTarget', (params) => {
-    for (const [frameId, entry] of framesByFrameId) {
-      if (entry.sessionId === params.sessionId) {
-        framesByFrameId.delete(frameId);
-        return;
+    sess.on('Target.detachedFromTarget', (params) => {
+      for (const [frameId, entry] of framesByFrameId) {
+        if (entry.sessionId === params.sessionId) {
+          framesByFrameId.delete(frameId);
+          return;
+        }
       }
-    }
-  });
+    });
+  };
+  track(mainSession);
 
   await mainSession.send('Target.setAutoAttach', {
     autoAttach: true, flatten: true, waitForDebuggerOnStart: false,
@@ -1070,30 +1286,99 @@ export function _resetBlocklistWarning() {
 }
 
 /**
- * Navigate to a URL and wait for the page to load.
+ * Go to a history entry and wait until the traversal has landed. A bfcache
+ * restore or a same-document entry never fires Page.loadEventFired, so wait
+ * for the main frame's Page.frameStoppedLoading instead: it follows the load
+ * event on a normal load and fires on both of those paths. Subscribed before
+ * the navigate call so it cannot be missed; times out at 30s like before.
+ * @param {*} page
+ * @param {string} entryId history entry id (from Page.getNavigationHistory)
  */
-async function navigate(page, url, timeout = 30000) {
-  await Promise.all([
-    page.session.once('Page.loadEventFired', timeout),
-    page.session.send('Page.navigate', { url }).then(result => {
-      if (result.errorText) throw new Error(`Navigation failed: ${result.errorText}`);
-    }),
-  ]);
-  // Brief settle time for dynamic content
-  await new Promise((r) => setTimeout(r, 500));
+async function traverse(page, entryId) {
+  const { session } = page;
+  const { frameTree } = await session.send('Page.getFrameTree');
+  const mainId = frameTree.frame.id;
+  let off = () => {};
+  let timer;
+  const landed = new Promise((resolve, reject) => {
+    timer = setTimeout(() => { off(); reject(new Error('timeout')); }, 30000);
+    off = session.on('Page.frameStoppedLoading', (p) => {
+      if (p.frameId === mainId) { clearTimeout(timer); off(); resolve(undefined); }
+    });
+  });
+  landed.catch(() => {});
+  try {
+    await session.send('Page.navigateToHistoryEntry', { entryId });
+  } catch (e) { clearTimeout(timer); off(); throw e; }
+  try { await landed; } catch { await new Promise((r) => setTimeout(r, 500)); }
+}
+
+/**
+ * Navigate to a URL and wait for the page to load. Resolves to the outcome of
+ * the main-document navigation (final URL after redirects, HTTP status);
+ * rejects with a NAV_FAILED error when the browser could not reach a document,
+ * or NAV_BLOCKED when the site lock refused the URL or a redirect hop.
+ * @param {*} page
+ * @param {string} url
+ * @param {number} [timeout]
+ * @param {import('./site-lock.js').SiteLock|null} [lock]
+ * @returns {Promise<NavigationOutcome>}
+ */
+async function navigate(page, url, timeout = 30000, lock = null) {
+  const { session } = page;
+  // Main-document responses (every redirect hop fires one; the last wins).
+  const docs = [];
+  const offDoc = session.on('Network.responseReceived', (p) => { if (p.type === 'Document') docs.push(p); });
+  // Load waiter, hand-rolled (not session.once) so it can be cancelled when
+  // Page.navigate fails or aborts and no load event will ever come.
+  let cancel = () => {};
+  const loaded = /** @type {Promise<void>} */ (new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { off(); reject(new Error('Timeout waiting for CDP event: Page.loadEventFired')); }, timeout);
+    const off = session.on('Page.loadEventFired', () => { cancel(); resolve(undefined); });
+    cancel = () => { clearTimeout(timer); off(); };
+  }));
+  loaded.catch(() => {}); // rejection is only read if we await it below
+  try {
+    lock?.startGoto(page.targetId);
+    const nav = await session.send('Page.navigate', { url });
+    // A lock-refused document (the URL or a redirect hop) also surfaces as
+    // ERR_ABORTED, so this must come before the aborted branch below.
+    const blocked = lock?.takeGotoBlock(page.targetId);
+    if (blocked) throw navBlocked(blocked.url, blocked.host);
+    // ERR_ABORTED is not a failure: a download (isDownload) or a 204 replaces
+    // no document and fires no load event, so don't wait for one.
+    const aborted = nav.errorText === 'net::ERR_ABORTED';
+    // ERR_HTTP_RESPONSE_CODE_FAILURE is a 4xx/5xx with an empty body: the
+    // document did load (Chromium's error page fires load, the Document
+    // response carries the status), so report it like any other HTTP error.
+    const httpError = nav.errorText === 'net::ERR_HTTP_RESPONSE_CODE_FAILURE';
+    if (nav.errorText && !aborted && !httpError) throw navFailed(url, nav.errorText);
+    // A same-document navigation (fragment-only change) commits no new document: Page.navigate
+    // returns no loaderId and no load event follows, so don't wait for one.
+    if (!aborted && nav.loaderId) await loaded;
+    // Brief settle time for dynamic content
+    await new Promise((r) => setTimeout(r, 500));
+    // loaderId is shared by every redirect hop of one navigation.
+    const last = docs.filter((d) => d.loaderId === nav.loaderId).pop();
+    return { url: last ? last.response.url : url, status: last ? last.response.status : 0, ...mitigation(last?.response.headers) };
+  } finally {
+    cancel();
+    offDoc();
+  }
 }
 
 /**
  * Get the ARIA accessibility tree for a page as a nested object.
  *
- * Walks every frame (main + iframes) via Page.getFrameTree, queries each
+ * Walks every frame (main + iframes) via Page.getFrameTree plus the tracked
+ * OOPIF sessions (the parent's tree omits cross-site frames), queries each
  * frame's AX tree on the right session (child session for OOPIF, main
  * session with frameId param for same-origin), and splices child frame
  * trees under their iframe placeholders in the parent. Refs are assigned
  * by a flat global counter so click/type/etc can resolve the right session
  * without the agent having to think about frames at all.
  */
-async function ariaTree(page) {
+async function ariaTree(page, refState = newRefState()) {
   const main = page.session;
   await main.send('Accessibility.enable');
 
@@ -1105,6 +1390,17 @@ async function ariaTree(page) {
     for (const child of node.childFrames || []) walk(child, node.frame.id);
   })(frameTree, null);
 
+  // Cross-site iframes (OOPIFs) are absent from the parent's Page.getFrameTree.
+  // The tracked child sessions know them: each reports its own frame's parentId.
+  const known = new Set(frames.map((f) => f.frame.id));
+  for (const [frameId, entry] of page.framesByFrameId || []) {
+    if (known.has(frameId)) continue;
+    try {
+      const { frameTree: own } = await entry.session.send('Page.getFrameTree');
+      frames.push({ frame: own.frame, parentId: own.frame.parentId ?? null });
+    } catch {} // detached mid-snapshot
+  }
+
   // 2. For each frame, fetch its AX nodes and build a tree. refMap value is
   //    { session, backendNodeId } so click(ref) routes to the right CDP
   //    session (essential for cross-process iframes). refCounter is shared
@@ -1113,7 +1409,6 @@ async function ariaTree(page) {
   const refMap = new Map();
   const treesByFrameId = new Map();
   const sessionByFrameId = new Map();
-  const refCounter = { value: 1 };
   let totalNodes = 0;
 
   for (let i = 0; i < frames.length; i++) {
@@ -1145,7 +1440,7 @@ async function ariaTree(page) {
     }
 
     totalNodes += nodes.length;
-    const tree = buildTree(nodes, frameSession, refMap, refCounter);
+    const tree = buildTree(nodes, frameSession, refMap, refState);
     if (tree) treesByFrameId.set(frame.id, tree);
   }
 
@@ -1172,22 +1467,39 @@ async function ariaTree(page) {
 }
 
 /**
+ * Ref numbering state for one document: `byNode` (CDP session → key → ref) makes a DOM node
+ * keep its number across snapshots, `next` is the counter, which never goes back, so a number
+ * is never reused for another element. The page replaces it on every new document.
+ */
+function newRefState() { return { next: 1, bySession: new Map() }; }
+
+/**
  * Transform CDP's flat AXNode array into a nested tree. Every tree node gets
- * a globally unique flat ref string from `refCounter` (shared across all
- * frames in one snapshot), and refMap is populated with ref → { session,
+ * a globally unique flat ref string from `refState` (shared across all
+ * frames, stable across snapshots of one document), and refMap is populated with ref → { session,
  * backendNodeId } so click/type can route to the right CDP session even when
  * the element lives in an iframe.
  * CDP nodes have parentId — we use that exclusively to avoid double-linking.
  */
-function buildTree(nodes, session, refMap, refCounter) {
+function buildTree(nodes, session, refMap, refState) {
   if (!nodes || nodes.length === 0) return null;
 
   const nodeMap = new Map();
   const linked = new Set();
 
-  // First pass: create tree nodes + populate refMap with flat global refs
+  // First pass: create tree nodes + populate refMap with flat global refs. A DOM node is
+  // keyed by its backend id (an AX node without one by its AX id; a repeat of the same key
+  // within one snapshot by occurrence), so it gets the same number it had before.
+  let known = refState.bySession.get(session);
+  if (!known) refState.bySession.set(session, known = new Map());
+  const seen = new Map();
   for (const node of nodes) {
-    const ref = String(refCounter.value++);
+    const base = node.backendDOMNodeId ? 'b' + node.backendDOMNodeId : 'a' + node.nodeId;
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    const key = n ? `${base}#${n}` : base;
+    let ref = known.get(key);
+    if (!ref) known.set(key, ref = String(refState.next++));
     nodeMap.set(node.nodeId, {
       nodeId: ref,
       backendDOMNodeId: node.backendDOMNodeId,

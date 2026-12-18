@@ -307,7 +307,7 @@ describe('CLI browse-batch', () => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'swiftbrowse-batch-'));
 
   after(() => {
-    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(tmpDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   });
 
   it('scrapes two URLs and creates batch-*.yml files', () => {

@@ -11,6 +11,8 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync } from
 import { join, resolve } from 'node:path';
 import { homedir, platform } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { parseAllowHosts } from './src/site-lock.js';
+import { env } from './src/env.js';
 
 const args = process.argv.slice(2);
 const cmd = args[0];
@@ -39,7 +41,14 @@ if (args.includes('--daemon-internal')) {
 } else if (cmd === 'goto' && args[1]) {
   await cmdProxy('goto', { url: args[1], timeout: parseFlag('--timeout') });
 } else if (cmd === 'snapshot') {
-  await cmdProxy('snapshot', { mode: parseFlag('--mode') });
+  const within = parseFlagAll('--within');
+  await cmdProxy('snapshot', {
+    mode: parseFlag('--mode'), links: hasFlag('--links') || undefined,
+    within: within && (within.length === 1 ? within[0] : within),
+    map: hasFlag('--map') || undefined, full: hasFlag('--full') || undefined,
+    maxChars: parseFlag('--max-chars') && Number(parseFlag('--max-chars')),
+    settle: hasFlag('--no-settle') ? false : undefined,
+  });
 } else if (cmd === 'text') {
   await cmdProxy('text', { maxChars: parseFlag('--max-chars') });
 } else if (cmd === 'extract' && args[1]) {
@@ -66,6 +75,8 @@ if (args.includes('--daemon-internal')) {
   await cmdProxy('scroll', { deltaY: Number(args[1]) });
 } else if (cmd === 'hover' && args[1]) {
   await cmdProxy('hover', { ref: args[1] });
+} else if (cmd === 'hold' && args[1]) {
+  await cmdProxy('hold', { ref: args[1], ms: args[2] ? Number(args[2]) : undefined });
 } else if (cmd === 'select' && args[1] && args[2]) {
   await cmdProxy('select', { ref: args[1], value: args[2] });
 } else if (cmd === 'eval' && args[1]) {
@@ -100,6 +111,8 @@ if (args.includes('--daemon-internal')) {
   await cmdProxy('save-state');
 } else if (cmd === 'dialog-log') {
   await cmdProxy('dialog-log');
+} else if (cmd === 'switch-engine' && args[1]) {
+  await cmdProxy('switch-engine', { engine: args[1] });
 } else {
   printUsage();
 }
@@ -137,6 +150,7 @@ async function cmdOpen() {
     blockUrls: parseFlagAll('--block-urls'),
     blockPrivateNetwork: hasFlag('--block-private-network') || undefined,
     uploadDir: parseFlag('--upload-dir') ? resolve(parseFlag('--upload-dir')) : undefined,
+    allowHosts: parseAllowHostsFlag(),
   };
 
   try {
@@ -185,6 +199,10 @@ async function cmdProxy(command, cmdArgs) {
     // Print result
     if (result.file && result.count !== undefined) {
       process.stdout.write(`${result.file} (${result.count} entries)\n`);
+    } else if (result.file && result.map) {
+      process.stdout.write(`${result.file}\nOver --max-chars, so here is the map of the page; zoom with: snapshot --within=<ref or name> (repeat the flag for several boxes), or --full for the path alone.\n${result.map}\n`);
+    } else if (result.file && result.note) {
+      process.stdout.write(`${result.file}\n${result.note}\n`);
     } else if (result.file) {
       process.stdout.write(`${result.file}\n`);
     } else if (result.value !== undefined) {
@@ -195,7 +213,7 @@ async function cmdProxy(command, cmdArgs) {
       try { unlinkSync(sessionPath); } catch { /* already gone */ }
       process.stdout.write('Session closed.\n');
     } else {
-      process.stdout.write('ok\n');
+      process.stdout.write(result.status ? `ok (HTTP ${result.status})\n` : 'ok\n');
     }
   } catch (err) {
     if (command === 'close') {
@@ -220,6 +238,7 @@ function browseOptions() {
     pruneMode: parseFlag('--prune-mode') || 'act',
     blockAds: !hasFlag('--no-block-ads'), blockUrls: parseFlagAll('--block-urls'),
     blockPrivateNetwork: hasFlag('--block-private-network'),
+    links: hasFlag('--links') || undefined, allowHosts: parseAllowHostsFlag(),
   };
 }
 
@@ -302,6 +321,7 @@ async function runDaemonInternal() {
     blockUrls: parseFlagAll('--block-urls'),
     blockPrivateNetwork: hasFlag('--block-private-network') || undefined,
     uploadDir: parseFlag('--upload-dir'),
+    allowHosts: parseAllowHostsFlag(),
   };
   const outputDir = parseFlag('--output-dir') || resolve('.swiftbrowse');
   const url = parseFlag('--url');
@@ -318,6 +338,18 @@ function parseFlag(name) {
     if (args[i] === name && args[i + 1] && !args[i + 1].startsWith('--')) return args[i + 1];
   }
   return undefined;
+}
+
+// --allow-hosts=a.com,*.b.org → validated array (site lock), or undefined when
+// absent. A bad entry exits here, before any browser or daemon is started.
+function parseAllowHostsFlag() {
+  const raw = parseFlag('--allow-hosts');
+  if (raw === undefined) return undefined;
+  try { return parseAllowHosts(raw.split(',')); }
+  catch (err) {
+    process.stderr.write(`Error: --allow-hosts: ${err.message}\n`);
+    process.exit(1);
+  }
 }
 
 function hasFlag(name) {
@@ -504,9 +536,9 @@ async function doctorEnvironment() {
   // Configured engine/mode/incognito. MCP selects the engine at server launch
   // via these env vars (mcp-server.js), which a running session can't see —
   // surfacing them here is the whole point.
-  const engine = (process.env.SWIFTBROWSE_ENGINE ?? process.env.BAREBROWSE_ENGINE) === 'firefox' ? 'firefox' : 'chromium';
-  const modeEnv = (process.env.SWIFTBROWSE_MODE ?? process.env.BAREBROWSE_MODE);
-  const incognito = (process.env.SWIFTBROWSE_INCOGNITO ?? process.env.BAREBROWSE_INCOGNITO) === '1';
+  const engine = env('ENGINE') === 'firefox' ? 'firefox' : 'chromium';
+  const modeEnv = env('MODE');
+  const incognito = env('INCOGNITO') === '1';
   console.log(`  Default engine: ${engine}  (override: SWIFTBROWSE_ENGINE=firefox | --engine firefox | connect({engine}))`);
   // Mode default differs by surface: CLI `open` → headless, MCP → hybrid.
   // SWIFTBROWSE_MODE overrides both, so report it directly when set.
@@ -631,7 +663,9 @@ Session:
     --incognito                     Clean, unauthenticated session (skip all auth injection)
     --browser=firefox|chromium      Cookie source browser
     --timeout=N                     Navigation timeout in ms
-    --prune-mode=act|read           Default pruning mode
+    --prune-mode=act|read|data      Default pruning mode (data: one line per record — tables with headers,
+                                    repeated items grouped; for data pages, not articles;
+                                    output starts with a one-line legend)
     --no-consent                    Skip consent dismissal
     --proxy=URL                     HTTP/SOCKS proxy server
     --viewport=WxH                  Viewport size (e.g. 1280x720)
@@ -645,13 +679,23 @@ Session:
                                     cloud-metadata hosts. Off by default so localhost browsing works.
     --upload-dir=DIR                Sandbox uploads: reject files outside DIR (symlinks resolved).
                                     Default: no restriction. (file:/chrome: schemes are always blocked.)
+    --allow-hosts=a.com,*.b.org     Site lock: top-level navigation (goto, redirects, links, popups) only to these
+                                    hosts; others fail with NAV_BLOCKED. *.host = subdomains only. Subresources and
+                                    iframes are not locked. Also accepted by browse. Not allowed with --port.
 
 Navigation:
   swiftbrowse goto <url>             Navigate to URL
   swiftbrowse back                   Go back in history
   swiftbrowse forward                Go forward in history
   swiftbrowse reload [--no-cache]    Reload current page
-  swiftbrowse snapshot [--mode=M]    ARIA snapshot -> .swiftbrowse/page-*.yml
+  swiftbrowse snapshot [--mode=M] [--links]  ARIA snapshot -> .swiftbrowse/page-*.yml (--links: link URLs)
+    --map                           Outline of the page's big boxes (ref + size) instead of content
+    --within=<box>                  Zoom to one box, as if it were the page: a ref from the map, a role (table),
+                                    role "name" (--within='list "Issues"'), or role after "heading". Repeat the flag
+                                    for several boxes (page order). Works with --mode and --links.
+    --full                          Skip the auto map. A snapshot over --max-chars (default 30000) is saved
+                                    in full and the map is printed after the path, to zoom from.
+    --no-settle                     Don't wait for the network to go quiet (up to 3s) before the first snapshot after a goto
   swiftbrowse readable               Clean article text -> .swiftbrowse/article-*.txt
   swiftbrowse screenshot [--format]  Screenshot -> .swiftbrowse/screenshot-*.png
   swiftbrowse pdf [--landscape]      PDF export -> .swiftbrowse/page-*.pdf
@@ -663,6 +707,7 @@ Interaction:
   swiftbrowse press <key>            Press key (Enter, Tab, Escape, ...)
   swiftbrowse scroll <deltaY>        Scroll (positive=down)
   swiftbrowse hover <ref>            Hover element
+  swiftbrowse hold <ref> [ms]        Press and hold (default 10000, max 30000) for Press & Hold challenges
   swiftbrowse select <ref> <value>   Select dropdown value
   swiftbrowse drag <from> <to>       Drag element to another
   swiftbrowse upload <ref> <files..> Upload files to file input
@@ -683,9 +728,10 @@ Debugging:
   swiftbrowse dialog-log             JS dialog log -> .swiftbrowse/dialogs-*.json
   swiftbrowse downloads              List Content-Disposition downloads + savedPath (JSON)
   swiftbrowse save-state             Cookies + localStorage -> .swiftbrowse/state-*.json
+  swiftbrowse switch-engine <chromium|firefox>  Swap the browser in place (page, tabs, refs are lost)
 
 One-shot:
-  swiftbrowse browse <url> [mode]    Browse + print snapshot to stdout
+  swiftbrowse browse <url> [mode] [--links] [--allow-hosts=...]  Browse + print snapshot to stdout
 
 MCP:
   swiftbrowse mcp                    Start MCP server (JSON-RPC over stdio)
@@ -693,8 +739,6 @@ MCP:
   swiftbrowse install --skill        Install Claude Code skill file
   swiftbrowse doctor                 Report engine/mode/browsers/cookie sources + active session,
                                     then scan MCP config locations + flag scope conflicts
-  swiftbrowse install                Auto-configure MCP for Claude Desktop / Cursor
-  swiftbrowse install --skill        Install SKILL.md for Claude Code
 
 As a library:
   import { browse, connect } from 'swiftbrowse';

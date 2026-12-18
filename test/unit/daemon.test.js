@@ -11,11 +11,18 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDaemonArgs, attachBiDiCapture, deserializeBiDi } from '../../src/daemon.js';
+import { buildDaemonArgs, deserializeBiDi } from '../../src/daemon.js';
+import { attachBiDiCapture } from '../../src/capture.js';
 
 const CLI = '/x/cli.js';
 
 describe('buildDaemonArgs', () => {
+  it('forwards --allow-hosts as one comma list, and nothing when unset (a dropped forward would silently drop the site lock)', () => {
+    const args = buildDaemonArgs({ allowHosts: ['a.com', '*.b.org'] }, '/out', undefined, CLI);
+    assert.equal(args[args.indexOf('--allow-hosts') + 1], 'a.com,*.b.org');
+    assert.ok(!buildDaemonArgs({}, '/out', undefined, CLI).includes('--allow-hosts'));
+  });
+
   it('forwards --incognito when opts.incognito is set', () => {
     const args = buildDaemonArgs({ incognito: true }, '/out', undefined, CLI);
     assert.ok(args.includes('--incognito'), 'incognito must reach the daemon child');

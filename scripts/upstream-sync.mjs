@@ -35,7 +35,8 @@ export const MANUAL = new Set(['package.json', 'package-lock.json', 'CHANGELOG.m
 /** Apply the fork's product rename to upstream text. Order matters. */
 export function renameText(s) {
   return s
-    .replace(/process\.env\.BAREBROWSE_(\w+)/g, '(process.env.SWIFTBROWSE_$1 ?? process.env.BAREBROWSE_$1)')
+    // Legacy env names stay readable through env() in src/env.js.
+    .replace(/process\.env\.BAREBROWSE_(\w+)/g, "env('$1')")
     .replaceAll('hamr0/barebrowse', 'saksham-loonker/swiftbrowse')
     .replaceAll('BAREBROWSE_', 'SWIFTBROWSE_')
     .replaceAll('barebrowse', 'swiftbrowse')

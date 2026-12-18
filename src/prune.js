@@ -64,6 +64,8 @@ const SKIP_ROLES = new Set([
  * @param {object} [options]
  * @param {'act'|'browse'|'navigate'|'full'|'read'} [options.mode='act'] - Pruning mode ('read' is an alias for 'browse')
  * @param {string} [options.context=''] - Search context for relevance filtering
+ * @param {boolean} [options.whole=false] - `tree` is a zoom box (snapshot `within`): it is the whole page, so the landmark step (1) is skipped
+ * @param {boolean} [options.links=false] - Links carry `urls` (see links.js): nodes that drop their children keep the URLs of links beneath them
  * @returns {object|null} Pruned tree
  */
 export function prune(tree, options = {}) {
@@ -78,11 +80,11 @@ export function prune(tree, options = {}) {
   // Wrap as array for pipeline
   let nodes = tree ? [tree] : [];
 
-  // Step 1: Extract landmark regions
-  nodes = extractRegions(nodes, allowedRegions);
+  // Step 1: Extract landmark regions (a zoom box is the whole page: keep it)
+  if (!options.whole) nodes = extractRegions(nodes, allowedRegions);
 
   // Step 2: Prune nodes
-  const ctx = { mode, parentRole: null, keywords };
+  const ctx = { mode, parentRole: null, keywords, links: !!options.links };
   nodes = nodes.map((n) => pruneNode(n, ctx)).filter(Boolean);
 
   // Step 3: Collapse structural wrappers
@@ -206,7 +208,7 @@ function pruneNode(node, ctx) {
     return { ...node, children: pruneChildren(node.children, ctx) };
   }
   if (node.role === 'group' && node.name) {
-    if (!isBrowse && /kleuren|colors?|couleurs?|farben/i.test(node.name)) {
+    if (!isBrowse && !ctx.links && /kleuren|colors?|couleurs?|farben/i.test(node.name)) {
       return collapseColors(node);
     }
     return { ...node, children: pruneChildren(node.children, ctx) };
@@ -219,7 +221,7 @@ function pruneNode(node, ctx) {
         return null;
       }
     }
-    return { ...node, children: [] };
+    return { ...node, children: [], ...carryUrls(node, ctx) };
   }
 
   // StaticText — CDP equivalent of mcprune's "text" nodes
@@ -435,21 +437,37 @@ function hasHeading(node) {
   return node.children?.some((c) => hasHeading(c)) ?? false;
 }
 
-function extractText(node, depth = 0) {
-  if (depth > 50) return node.name || ''; // guard against deeply nested trees
-  let text = node.name || '';
-  for (const child of (node.children || [])) text += ' ' + extractText(child, depth + 1);
-  return text;
+// Iterative (pre-order) so arbitrarily deep real-world trees neither overflow
+// the stack nor lose content.
+function extractText(node) {
+  const parts = [];
+  const stack = [node];
+  while (stack.length) {
+    const n = stack.pop();
+    parts.push(n.name || '');
+    const kids = n.children || [];
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
+  return parts.join(' ');
 }
 
-function flatten(nodes, depth = 0) {
-  if (depth > 100) return nodes.slice(); // guard against deeply nested trees
+function flatten(nodes) {
   const result = [];
-  for (const n of nodes) {
+  const stack = [...nodes].reverse();
+  while (stack.length) {
+    const n = stack.pop();
     result.push(n);
-    if (n.children) result.push(...flatten(n.children, depth + 1));
+    const kids = n.children || [];
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
   }
   return result;
+}
+
+// Links on: a node that drops its children keeps the URLs of the links beneath it.
+function carryUrls(node, ctx) {
+  if (!ctx.links) return {};
+  const urls = [...new Set(flatten([node]).flatMap((n) => n.urls || []))];
+  return urls.length ? { urls } : {};
 }
 
 function condenseCard(node) {

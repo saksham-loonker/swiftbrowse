@@ -31,7 +31,7 @@
   "files": [
     "src/",
     "types/",
-    "commands/swiftbrowse/",
+    "commands/",
     "cli.js",
     "mcp-server.js",
     "swiftbrowse.context.md",
@@ -46,7 +46,7 @@
   },
   "scripts": {
     "test": "node --test --test-concurrency=2 --test-timeout=120000 test/unit/*.test.js test/integration/*.test.js",
-    "test:unit": "node --test test/unit/*.test.js",
+    "test:unit": "node --test --test-concurrency=2 test/unit/*.test.js",
     "test:integration": "node --test --test-concurrency=2 --test-timeout=120000 test/integration/*.test.js",
     "typecheck": "tsc --noEmit",
     "build:types": "tsc",

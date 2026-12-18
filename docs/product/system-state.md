@@ -35,8 +35,9 @@ Every action returns a **pruned ARIA snapshot** -- the agent's view of the page 
 
 | Action | Method | What It Does | Status |
 |--------|--------|-------------|--------|
-| Navigate | `page.goto(url)` | Load a URL, wait for page load, dismiss consent | Done |
+| Navigate | `page.goto(url)` | Load a URL, wait for page load, dismiss consent; resolves `{ url, status }`, rejects `NAV_FAILED` when unreachable | Done |
 | Snapshot | `page.snapshot()` | Pruned ARIA tree (47-95% token reduction) | Done |
+| Map + zoom | `page.snapshot({ map: true })`, `page.snapshot({ within })` | Outline of the page's big boxes; one or several boxes as the whole page, in any mode. Library default unchanged; MCP/CLI return the map for a snapshot over `maxChars` | Done |
 | Click | `page.click(ref)` | Scroll into view, mouse press+release at element center | Done |
 | Type | `page.type(ref, text)` | Focus element, insert text (fast batch mode) | Done |
 | Type (clear) | `page.type(ref, text, { clear: true })` | Select-all + delete, then type (replaces pre-filled content) | Done |
@@ -44,6 +45,7 @@ Every action returns a **pruned ARIA snapshot** -- the agent's view of the page 
 | Press | `page.press(key)` | Special key: Enter, Tab, Escape, Backspace, Delete, arrows, Home/End, PageUp/Down, Space | Done |
 | Scroll | `page.scroll(deltaY)` | Mouse wheel event (positive=down, negative=up) | Done |
 | Hover | `page.hover(ref)` | Move mouse to element center (triggers hover styles/tooltips) | Done |
+| Hold | `page.hold(ref, ms)` | Press, wait `ms`, release; plain press, for Press & Hold bot challenges | Done |
 | Select | `page.select(ref, value)` | Set `<select>` value or click custom dropdown option | Done |
 | Screenshot | `page.screenshot(opts)` | `Page.captureScreenshot`, returns base64 string | Done |
 | Wait for nav | `page.waitForNavigation()` | Promise.race of loadEventFired + frameNavigated (SPA-aware) | Done |
@@ -53,7 +55,7 @@ Every action returns a **pruned ARIA snapshot** -- the agent's view of the page 
 | Drag | `page.drag(fromRef, toRef)` | Mouse down on source, move to target, release | Done |
 | Upload | `page.upload(ref, files)` | Set files on file input via `DOM.setFileInputFiles` | Done |
 | PDF | `page.pdf(opts)` | Export page as PDF via `Page.printToPDF` | Done |
-| Tabs | `page.tabs()` / `page.switchTab(index)` | List and switch between browser tabs | Done |
+| Tabs | `page.tabs()` / `page.switchTab(index)` | List and switch between browser tabs (a launched browser's stray `about:blank` is hidden; attach mode lists all) | Done |
 | Dialog handling | Auto | JS alert/confirm/prompt auto-dismissed, logged to `page.dialogLog` | Done |
 | Save state | `page.saveState(filePath)` | Export cookies + localStorage to JSON for later `--storage-state` | Done |
 | Inject cookies | `page.injectCookies(url, opts)` | Extract cookies from Firefox/Chromium, inject via CDP | Done |
@@ -76,13 +78,13 @@ Every action returns a **pruned ARIA snapshot** -- the agent's view of the page 
 | **Form submission** | `press('Enter')` with proper `text: '\r'` triggers onsubmit | Both |
 | **Tab between fields** | `press('Tab')` with `text: '\t'` moves focus | Both |
 | **SPA navigation** (YouTube, GitHub) | `waitForNavigation()` uses frameNavigated + loadEventFired race | Both |
-| **Bot detection** (Google, Reddit) | ARIA node count (<50 = blocked) + text heuristics. `botBlocked` flag + `[BOT CHALLENGE DETECTED]` snapshot warning. Stealth patches (headless) + automatic headed fallback | Both |
+| **Bot detection** (Google, Reddit) | ARIA node count (<50 = blocked) + text heuristics. Also a challenge iframe (small page or dialog, no form field of its own) and Cloudflare's `cf-mitigated: challenge` header. `page.botBlocked` flag (read this; set at goto, recomputed by every `snapshot()`) + snapshot first line `[BOT CHALLENGE DETECTED — page content may be incomplete or blocked]` (both engines). `hold(ref, ms)` passes Press & Hold walls. Stealth patches (headless) + automatic headed fallback | Both |
 | **`navigator.webdriver`** | Stealth patches: webdriver, plugins, languages, chrome object | Headless |
 | **JS dialogs** (alert/confirm/prompt) | Auto-dismiss via `Page.handleJavaScriptDialog`, logged to `dialogLog` | Both |
-| **Profile locking** | Unique temp dir per headless instance (`/tmp/swiftbrowse-<pid>-<ts>`) | Headless |
+| **Profile locking** | Unique temp dir per headless instance (`/tmp/swiftbrowse-<pid>-<ts>`). A launch that fails (start timeout, early exit, bad endpoint — both engines) SIGKILLs the browser's whole process group and removes the temp dir before rejecting. **Hard-kill safety (Linux):** if the launcher itself is `kill -9`'d or crashes (no exit handler can run), the browser still dies with it: Chromium is spawned with `--remote-debugging-pipe` and stdio fds 3/4 as a parent-death tether (the kernel closes the pipe, Chromium exits with its helpers); Firefox is spawned through `setpriv --pdeathsig SIGKILL` when `setpriv` exists (Linux only; without it, or off Linux, a hard kill still orphans Firefox). The dead launcher's leftover `swiftbrowse-*` temp dirs (Chromium profile, Firefox profile, download dirs, all named with the owner pid) are removed by the next launch's sweep, which keeps any dir whose owner pid or browser lock is still live. Known limits: a reused pid keeps its dir; a dir whose Chromium lock names a different hostname (renamed machine, container sharing `/tmp`) is kept forever; a Snap Firefox (its setuid wrapper clears pdeathsig) can still be orphaned, though its profile is kept while it runs | Headless |
 | **Shared memory crash** (Linux) | `--disable-dev-shm-usage` prevents `/dev/shm` exhaustion under heavy tab load | Headless |
 | **ARIA noise** | 9-step pruning: wrapper collapse, noise removal, landmark promotion | Both |
-| **Hostile navigation (prompt-injected agent)** | v0.11.0: `goto()`/`browse()` block `file:`/`view-source:`/`chrome:`/etc. by default (`src/url-guard.js`); opt-in `blockPrivateNetwork` (loopback/RFC-1918/link-local/cloud-metadata SSRF guard) and `uploadDir` (realpath-checked upload sandbox). Cookie injection scoped by precise RFC-6265 domain match | Both |
+| **Hostile navigation (prompt-injected agent)** | v0.11.0: `goto()`/`browse()` block `file:`/`view-source:`/`chrome:`/etc. by default (`src/url-guard.js`); opt-in `blockPrivateNetwork` (loopback/RFC-1918/link-local/cloud-metadata SSRF guard) and `uploadDir` (realpath-checked upload sandbox). Cookie injection scoped by precise RFC-6265 domain match. Opt-in site lock `allowHosts` (`src/site-lock.js`): top-frame navigations to hosts off the list (goto, redirect hops, links, JS jumps, popups, new tabs) are failed in the browser and `goto()` rejects `NAV_BLOCKED`; subresources, iframes and WebSocket are not locked; refused in attach mode | Both |
 
 ### Not yet handled
 
@@ -187,6 +189,7 @@ Thirteen modules, zero required dependencies.
 | `src/stealth.js` | 51 | Navigator patches for headless anti-detection |
 | `src/bareagent.js` | 161 | Tool adapter for bareagent Loop |
 | `src/daemon.js` | ~230 | Background HTTP server holding connect() session for CLI mode |
+| `src/capture.js` | ~170 | Console + network log capture (CDP and BiDi) shared by the daemon and the MCP `logs` tool; follows client swaps via `src/client-swap.js` |
 | `src/session-client.js` | ~60 | HTTP client to daemon (sendCommand, readSession, isAlive) |
 | `mcp-server.js` | ~340 | MCP server (JSON-RPC 2.0 over stdio, assess session reuse + concurrency) |
 
@@ -219,7 +222,7 @@ Try headless first. If bot-blocked (Cloudflare, etc.), auto-launch headed for th
 - One flag: `mode: 'hybrid'`
 
 ### Interactions -- done, real-world tested
-On `connect()` sessions: `click(ref)`, `type(ref, text, opts)`, `press(key)`, `scroll(deltaY)`, `hover(ref)`, `select(ref, value)`, `screenshot()`, `waitForNavigation()`, `waitForNetworkIdle()`, `injectCookies(url, opts)`.
+On `connect()` sessions: `click(ref)`, `type(ref, text, opts)`, `press(key)`, `scroll(deltaY)`, `hover(ref)`, `hold(ref, ms)`, `select(ref, value)`, `screenshot()`, `waitForNavigation()`, `waitForNetworkIdle()`, `injectCookies(url, opts)`.
 - Refs come from ARIA snapshot (`[ref=N]` markers)
 - Click: `DOM.scrollIntoViewIfNeeded` -> `DOM.getBoxModel` -> center -> `Input.dispatchMouseEvent`
 - Type: `DOM.focus` + `Input.insertText` (fast) or `Input.dispatchKeyEvent` (triggers handlers)
@@ -227,6 +230,7 @@ On `connect()` sessions: `click(ref)`, `type(ref, text, opts)`, `press(key)`, `s
 - Press: special keys (Enter, Tab, Escape, Backspace, arrows) with proper key/code/keyCode
 - Scroll: `Input.dispatchMouseEvent` mouseWheel
 - Hover: `DOM.scrollIntoViewIfNeeded` -> `Input.dispatchMouseEvent` mouseMoved
+- Hold: mouseMoved + mousePressed at element center, wait `ms`, mouseReleased (no motion path; Firefox: BiDi `input.performActions` pointerDown/pause/pointerUp)
 - Select: native `<select>` (set value + change event) or custom dropdown (click + find option)
 - Screenshot: `Page.captureScreenshot` -> base64 string (png/jpeg/webp)
 - WaitForNavigation: `Promise.race` of `Page.loadEventFired` + `Page.frameNavigated` (SPA-aware)
@@ -252,10 +256,10 @@ Chrome permission prompts (location, notifications, camera, mic, etc.) are suppr
 - No user prompt ever appears -- agents browse without interruption
 
 ### Cross-browser cookie injection -- done
-Auto mode merges cookies from all detected browsers (Chromium + Firefox, last-write-wins by name+domain). No need to use Chromium as daily browser.
+Auto mode merges cookies from all detected browsers (Chromium + Firefox, last-write-wins by name+domain+path; partitioned/CHIPS Firefox cookies are skipped). No need to use Chromium as daily browser.
 - `browse()`: auto-injects merged cookies before navigation (opt-out with `{ cookies: false }`)
 - `connect()`: manual injection via `page.injectCookies(url, { browser: 'firefox' })`
-- MCP `goto`: auto-injects cookies before every navigation
+- MCP `goto`: auto-injects cookies before every navigation; the `capabilities` tool's `cookies` field reports what was injected (names/domains/paths only, never values)
 - Proven: YouTube login session transferred from Firefox -> headed Chromium -> video playback
 
 ### Stealth patches -- done
@@ -313,7 +317,7 @@ Raw JSON-RPC 2.0 over stdio. Zero SDK dependencies. `npm install swiftbrowse` th
 }
 ```
 
-12 tools: browse (one-shot), goto, snapshot, click, type, press, scroll, back, forward, drag, upload, pdf.
+23 tools: browse (one-shot), goto, snapshot (`map`, `within`, `full`; an over-`maxChars` snapshot returns the map), readable, click, type, press, scroll, hover, hold, select, back, forward, reload, drag, upload, pdf, screenshot, wait_for, tabs, logs (console or network log inline, tier `r`; uncaught errors included; empty after a release or engine switch), capabilities, switch_engine (plus opt-in `eval` and `assess`). `switch_engine` swaps chromium/firefox in place (page, tabs and refs reset); CLI equivalent is `swiftbrowse switch-engine`. `SWIFTBROWSE_TIER=r|rw|rwx` (default `rwx`) hides tools above the tier (`r` reads, `rw` adds click/type/press/select/drag/hover/hold/switch_engine, `rwx` adds upload/eval); `SWIFTBROWSE_ALLOW=a.com,*.b.org` sets the site lock; bad values refuse to start. Every tool carries MCP annotations (`readOnlyHint`/`destructiveHint`/`openWorldHint`/`idempotentHint`).
 Action tools return `'ok'` -- agent calls `snapshot` explicitly (MCP tool calls are cheap to chain).
 `browse` and `snapshot` accept `maxChars` (default 30000) — large snapshots are saved to `.swiftbrowse/` and a file path is returned.
 Session runs in hybrid mode (headless + automatic headed fallback on bot detection). `goto` injects cookies from the user's browser before navigation.
@@ -335,7 +339,7 @@ Architecture: `open` spawns a detached child process running an HTTP server on a
 
 **Auth (v0.11.0):** loopback alone is not an authorization boundary (shared across local users), so the daemon mints a 32-byte token at startup, writes it into `session.json` (mode `0600`) and requires it on `POST /command` via `x-swiftbrowse-token` (constant-time compare). `session-client` sends it transparently. Session dir is `0700`; snapshots/`saveState`/logs are `0600`. `GET /status` stays open (liveness only).
 
-Full commands: open, close, status, goto, back, forward, snapshot, screenshot, pdf, click, type, fill, press, scroll, hover, select, drag, upload, tabs, tab, eval, wait-idle, wait-for, console-logs, network-log, dialog-log, save-state.
+Full commands: open, close, status, goto, back, forward, snapshot, screenshot, pdf, click, type, fill, press, scroll, hover, hold, select, drag, upload, tabs, tab, eval, wait-idle, wait-for, console-logs, network-log, dialog-log, save-state, switch-engine.
 
 Self-sufficiency features (console/network capture, eval) let agents debug without guessing -- they see JS errors and failed requests directly.
 

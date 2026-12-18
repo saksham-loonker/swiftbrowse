@@ -7,7 +7,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, statSync, unlinkSync } from 'node:fs';
-import { TIMEOUTS, TOOLS, saveSnapshot, idleMs, waitForDeadline } from '../../mcp-server.js';
+import { TIMEOUTS, TOOLS, saveSnapshot, idleMs, waitForDeadline, waitTimeout, cookieReport } from '../../mcp-server.js';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join as joinPath } from 'node:path';
@@ -241,7 +241,7 @@ describe('MCP tool surface (H6)', () => {
     // These existed in the connect() API + daemon + bareagent but weren't
     // wired through the MCP server until H6. Each gap meant Claude Desktop /
     // Cursor / Code agents couldn't reach them at all.
-    for (const tool of ['screenshot', 'wait_for', 'tabs', 'select', 'hover', 'reload']) {
+    for (const tool of ['screenshot', 'wait_for', 'tabs', 'select', 'hover', 'hold', 'reload']) {
       assert.ok(toolNames.includes(tool),
         `MCP TOOLS must include "${tool}" — H6 added it; if absent it's not reachable from MCP clients`);
     }
@@ -413,4 +413,53 @@ describe('waitForDeadline (wait_for outer deadline follows requested wait)', () 
   for (const [t, want] of cases) {
     it(`${t} -> ${want}`, () => assert.equal(waitForDeadline(t), want));
   }
+  // MCP doesn't enforce schema types: non-numeric input must fall back to the default, not NaN.
+  for (const t of ['abc', NaN, -5, '', Infinity, null]) {
+    it(`${String(t)} -> default deadline`, () => assert.equal(waitForDeadline(t), 60000));
+  }
+  it('numeric string "90000" -> 95000', () => assert.equal(waitForDeadline('90000'), 95000));
+  it('waitTimeout coerces what page.waitFor receives', () => {
+    assert.equal(waitTimeout('abc'), 30000);
+    assert.equal(waitTimeout('90000'), 90000);
+    assert.equal(waitTimeout(-5), 30000);
+  });
+});
+
+describe('cookieReport (capabilities cookies field)', () => {
+  const jar = [
+    { name: 'sid', domain: '.example.com', path: '/', value: 'SECRET-VALUE-1' },
+    { name: 'sid', domain: '.example.com', path: '/api', value: 'SECRET-VALUE-2' },
+  ];
+
+  it('lists name @ domain/path and never a value', () => {
+    const r = cookieReport('https://example.com/', { cookies: jar });
+    assert.equal(r.injected, 2);
+    assert.deepEqual(r.cookies, ['sid @ .example.com/', 'sid @ .example.com/api']);
+    assert.ok(!JSON.stringify(r).includes('SECRET-VALUE'));
+  });
+
+  it('carries the error, and reports incognito without reading cookies', () => {
+    assert.equal(cookieReport('https://a.test/', { error: 'boom' }).error, 'boom');
+    assert.deepEqual(cookieReport('https://a.test/', { cookies: jar, incognito: true }),
+      { url: 'https://a.test/', injected: 0, incognito: true });
+  });
+});
+
+describe('snapshot tool: map + zoom params', () => {
+  const snap = TOOLS.find((t) => t.name === 'snapshot');
+  it('declares map, within (string | number | array) and full, with the map -> zoom ladder in the description', () => {
+    const p = snap.inputSchema.properties;
+    assert.equal(p.map.type, 'boolean');
+    assert.equal(p.full.type, 'boolean');
+    assert.deepEqual(p.within.anyOf.map((a) => a.type), ['string', 'number', 'array']);
+    assert.match(snap.description, /map:true/);
+    assert.match(snap.description, /within=/);
+    assert.match(snap.description, /full:true/);
+  });
+  it('stays a read tier tool and idempotent', async () => {
+    const { TOOL_TIER } = await import('../../mcp-server.js');
+    assert.equal(TOOL_TIER.snapshot, 'r');
+    assert.equal(snap.annotations.idempotentHint, true);
+    assert.equal(snap.annotations.readOnlyHint, true);
+  });
 });

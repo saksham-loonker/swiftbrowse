@@ -56,7 +56,7 @@ async function killedBrowserCloses(opts, isMain) {
   } finally {
     for (const r of [...using(tmp), ...using(chromiumProfile)]) { try { process.kill(r.pid, 'SIGKILL'); } catch {} }
     if (prev === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prev;
-    rmSync(tmp, { recursive: true, force: true });
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
     for (const d of readdirSync(tmpdir()).filter((d) => d.startsWith(profilePrefix))) rmSync(join(tmpdir(), d), { recursive: true, force: true });
   }
 }

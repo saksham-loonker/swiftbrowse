@@ -93,6 +93,118 @@ describe('connect({ engine: firefox }) — BiDi transport + AX reconstruction', 
     }
   });
 
+  for (const engine of ['firefox', 'chromium']) {
+    it(`clicks a button inside an open shadow root by ref (${engine})`, async () => {
+      const page = await connect({ engine, mode: 'headless' });
+      try {
+        await page.goto(data(`<title>before</title><div id="host"></div>
+          <script>const r = document.getElementById('host').attachShadow({mode:'open'});
+          r.innerHTML = '<button id="b">Shadow Click</button>';
+          r.getElementById('b').addEventListener('click', () => { document.title = 'clicked'; });</script>`));
+        await new Promise((r) => setTimeout(r, 200));
+        const snap = await page.snapshot({ mode: 'browse' });
+        const ref = snap.match(/Shadow Click[^\n]*\[ref=(\d+)\]/);
+        assert.ok(ref, `shadow button has a ref:\n${snap}`);
+        await page.click(ref[1]);
+        await new Promise((r) => setTimeout(r, 200));
+        assert.match(await page.snapshot({ mode: 'browse' }), /clicked/, 'the shadow button handler ran');
+      } finally {
+        await page.close();
+      }
+    });
+  }
+
+  for (const engine of ['firefox', 'chromium']) {
+    it(`click covered by an overlay throws (${engine}, N36)`, async () => {
+      const page = await connect({ engine, mode: 'headless' });
+      try {
+        await page.goto(data(`<title>before</title><button onclick="document.title='clicked'">Target</button>
+          <div class="modal-bg" style="position:fixed;inset:0"></div>`));
+        const ref = (await page.snapshot({ mode: 'browse' })).match(/Target[^\n]*\[ref=(\d+)\]/)[1];
+        await assert.rejects(page.click(ref), /covered by <div class="modal-bg">/);
+        await new Promise((r) => setTimeout(r, 200));
+        assert.match(await page.snapshot({ mode: 'browse' }), /before/, 'handler did not run');
+      } finally {
+        await page.close();
+      }
+    });
+  }
+
+  for (const engine of ['firefox', 'chromium']) {
+    it(`click on a custom checkbox covered by its own label toggles it (${engine}, N40)`, async () => {
+      const page = await connect({ engine, mode: 'headless' });
+      try {
+        await page.goto(data(`<title>before</title>
+          <div style="position:relative;width:24px;height:24px">
+            <input type="checkbox" id="cb" style="position:absolute;inset:0;width:24px;height:24px;margin:0;opacity:0">
+            <label for="cb" style="position:absolute;inset:0;display:block">box</label>
+          </div>`));
+        const ref = (await page.snapshot({ mode: 'browse' })).match(/checkbox[^\n]*\[ref=(\d+)\]/)[1];
+        await page.click(ref);
+        await new Promise((r) => setTimeout(r, 200));
+        const checked = page.bidi ? await page.bidi.evaluate(page.context, 'document.getElementById("cb").checked', false)
+          : (await page.cdp.send('Runtime.evaluate', { expression: 'document.getElementById("cb").checked', returnByValue: true })).result.value;
+        assert.equal(checked, true, 'the checkbox toggled');
+      } finally {
+        await page.close();
+      }
+    });
+  }
+
+  for (const engine of ['firefox', 'chromium']) {
+    it(`a click that opens a new tab is noted once in the next snapshot (${engine}, N38)`, async () => {
+      const srv = createServer((q, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end(q.url === '/' ? '<a href="/second" target="_blank">Open</a><button onclick="window.open(\'/third\')">Pop</button>' : `<title>${q.url}</title>hi`);
+      });
+      await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+      const base = `http://127.0.0.1:${srv.address().port}`;
+      const page = await connect({ engine, mode: 'headless', allowLocalUrls: true });
+      try {
+        await page.goto(base + '/');
+        const snap = await page.snapshot({ mode: 'browse' });
+        assert.ok(!/new tab opened/.test(snap), 'no note before any click');
+        await page.click(snap.match(/link "Open"[^\n]*\[ref=(\d+)\]/)[1]);
+        await new Promise((r) => setTimeout(r, 800));
+        const after = await page.snapshot({ mode: 'browse' });
+        const tabs = await page.tabs();
+        const idx = tabs.findIndex((t) => t.url === base + '/second');
+        assert.ok(idx > 0, 'the new tab is listed');
+        assert.match(after, new RegExp(`\\[new tab opened by this page: ${base}/second — tabs\\(\\) lists it, switchTab\\(${idx}\\) moves to it\\]`));
+        assert.ok(!/new tab opened/.test(await page.snapshot({ mode: 'browse' })), 'shown once');
+        await page.click(after.match(/button "Pop"[^\n]*\[ref=(\d+)\]/)[1]);
+        await new Promise((r) => setTimeout(r, 800));
+        assert.match(await page.snapshot({ mode: 'browse' }), new RegExp(`new tab opened by this page: ${base}/third`));
+      } finally {
+        await page.close();
+        srv.close();
+      }
+    });
+  }
+
+  for (const engine of ['firefox', 'chromium']) {
+    it(`click on a disabled control throws and does nothing (${engine}, N39)`, async () => {
+      const page = await connect({ engine, mode: 'headless' });
+      try {
+        await page.goto(data(`<title>before</title>
+          <button disabled onclick="document.title='clicked-disabled'">Off</button>
+          <div aria-disabled="true"><button onclick="document.title='clicked-aria'">Aria off</button></div>
+          <button onclick="document.title='clicked-on'">On</button>`));
+        const snap = await page.snapshot({ mode: 'browse' });
+        const ref = (n) => snap.match(new RegExp(`${n}[^\\n]*\\[ref=(\\d+)\\]`))[1];
+        await assert.rejects(page.click(ref('"Off"')), /click blocked: the element is disabled/);
+        await assert.rejects(page.click(ref('"Aria off"')), /click blocked: the element is disabled/);
+        await new Promise((r) => setTimeout(r, 200));
+        assert.match(await page.snapshot({ mode: 'browse' }), /before/, 'no handler ran');
+        await page.click(ref('"On"'));
+        await new Promise((r) => setTimeout(r, 200));
+        assert.match(await page.snapshot({ mode: 'browse' }), /clicked-on/);
+      } finally {
+        await page.close();
+      }
+    });
+  }
+
   it('reconstructs the tree under a strict CSP (script.evaluate in an isolated realm)', async () => {
     const page = await connect({ engine: 'firefox', mode: 'headless' });
     try {
@@ -577,10 +689,11 @@ describe('connect({ engine: firefox }) — saveState (Phase 4)', { skip: !hasFir
   after(() => server?.close());
 
   it('writes cookies + localStorage to a 0600 JSON file (CDP-symmetric shape)', async () => {
-    const { mkdtempSync, readFileSync, statSync } = await import('node:fs');
+    const { mkdtempSync, readFileSync, statSync, rmSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
-    const file = join(mkdtempSync(join(tmpdir(), 'bb-state-')), 'state.json');
+    const dir = mkdtempSync(join(tmpdir(), 'bb-state-'));
+    const file = join(dir, 'state.json');
     const page = await connect({ engine: 'firefox', mode: 'headless' });
     try {
       await page.goto(origin);
@@ -600,6 +713,7 @@ describe('connect({ engine: firefox }) — saveState (Phase 4)', { skip: !hasFir
       if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600, 'state file is 0600');
     } finally {
       await page.close();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
     }
   });
 });

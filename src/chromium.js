@@ -9,8 +9,8 @@ import { killTreeSync } from './process-tree.js';
  */
 
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, rmSync, mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, rmSync, readdirSync, readlinkSync, mkdtempSync } from 'node:fs';
+import { tmpdir, hostname } from 'node:os';
 import { join } from 'node:path';
 
 /** Block the current thread for `ms` without spawning a process. */
@@ -159,6 +159,7 @@ export async function launch(opts = {}) {
 
   const args = [
     `--remote-debugging-port=${port}`,
+    '--remote-debugging-pipe',
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-background-networking',
@@ -194,6 +195,7 @@ export async function launch(opts = {}) {
   if (opts.userDataDir) {
     args.push(`--user-data-dir=${opts.userDataDir}`);
   } else {
+    sweepStaleProfiles();
     ownedProfileDir = mkdtempSync(join(tmpdir(), `swiftbrowse-${process.pid}-`));
     args.push(`--user-data-dir=${ownedProfileDir}`);
   }
@@ -214,58 +216,70 @@ export async function launch(opts = {}) {
   // directly. The SIGINT handler in registerExitHandlers() that calls
   // reapAllSync() is what actually kills Chromium under Ctrl-C now. Do not
   // remove that handler without restoring some other path to reap children.
+  //
+  // Parent-death tether: --remote-debugging-pipe makes Chromium read CDP from
+  // fd 3 and write to fd 4. We never use them (CDP still goes over the ws
+  // port) — they exist so that when this Node process dies by SIGKILL/crash,
+  // where no exit handler can run, the kernel closes our end, Chromium reads
+  // EOF and exits itself, helpers included. Without it the browser is
+  // orphaned to init with its profile dir. Nothing may write to these fds.
   const child = spawn(binary, args, {
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+    // Windows has no process groups; process-tree.js reaps the tree there.
     detached: process.platform !== 'win32',
     windowsHide: !opts.headed,
   });
+  // Drop our ends once Chromium is gone so they can't hold the event loop.
+  child.once('exit', () => { child.stdio[3]?.destroy(); child.stdio[4]?.destroy(); });
+  child.stdout?.resume(); // never read; drain so a chatty browser cannot block on a full pipe
 
-  child.stdout.resume();
-
-  // Parse the WebSocket URL from stderr
-  // Chrome prints: "DevTools listening on ws://127.0.0.1:PORT/devtools/browser/UUID"
-  let wsUrl;
+  // Not in activeBrowsers yet, so nothing else would reap it: any failure
+  // before registration (start timeout, spawn error, early exit, bad URL)
+  // must kill the process group and remove the profile dir itself.
+  let wsUrl, actualPort;
   try {
-  wsUrl = await new Promise((resolve, reject) => {
-    let stderr = '';
-    const timeout = setTimeout(() => {
-      reject(new Error(`Browser failed to start within 10s. stderr: ${stderr}`));
-    }, 10000);
+    // Parse the WebSocket URL from stderr
+    // Chrome prints: "DevTools listening on ws://127.0.0.1:PORT/devtools/browser/UUID"
+    wsUrl = await new Promise((resolve, reject) => {
+      let stderr = '';
+      const timeout = setTimeout(() => {
+        reject(new Error(`Browser failed to start within 10s. stderr: ${stderr}`));
+      }, 10000);
 
-    child.stderr.on('data', (chunk) => {
-      stderr = (stderr + chunk.toString()).slice(-65536);
-      const match = stderr.match(/ws:\/\/[^\s]+/);
-      if (match) {
-        clearTimeout(timeout);
-        const endpoint = new URL(match[0]);
-        if (endpoint.protocol !== 'ws:' || !['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname)) {
-          reject(new Error('Browser reported a non-loopback debugging endpoint'));
-          return;
+      child.stderr?.on('data', (chunk) => {
+        stderr = (stderr + chunk.toString()).slice(-65536); // bounded: stderr can be chatty
+        const match = stderr.match(/ws:\/\/[^\s]+/);
+        if (match) {
+          clearTimeout(timeout);
+          const endpoint = new URL(match[0]);
+          // Only ever connect to a loopback endpoint the browser itself reported.
+          if (endpoint.protocol !== 'ws:' || !['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname)) {
+            reject(new Error('Browser reported a non-loopback debugging endpoint'));
+            return;
+          }
+          resolve(match[0]);
         }
-        resolve(match[0]);
-      }
+      });
+
+      child.on('error', (err) => {
+        clearTimeout(timeout);
+        reject(new Error(`Failed to launch browser: ${err.message}`));
+      });
+
+      child.on('exit', (code) => {
+        clearTimeout(timeout);
+        if (!stderr.includes('ws://')) {
+          reject(new Error(`Browser exited with code ${code}. stderr: ${stderr}`));
+        }
+      });
     });
 
-    child.on('error', (err) => {
-      clearTimeout(timeout);
-      reject(new Error(`Failed to launch browser: ${err.message}`));
-    });
-
-    child.on('exit', (code) => {
-      clearTimeout(timeout);
-      if (!stderr.includes('ws://')) {
-        reject(new Error(`Browser exited with code ${code}. stderr: ${stderr}`));
-      }
-    });
-  });
-
+    // Extract port from wsUrl
+    actualPort = parseInt(new URL(wsUrl).port, 10);
   } catch (err) {
     await cleanupBrowser({ process: child, ownedProfileDir });
     throw err;
   }
-
-  // Extract port from wsUrl
-  const actualPort = parseInt(new URL(wsUrl).port, 10);
 
   const browser = { wsUrl, process: child, port: actualPort, ownedProfileDir };
 
@@ -276,6 +290,54 @@ export async function launch(opts = {}) {
   child.once('exit', () => activeBrowsers.delete(browser));
 
   return browser;
+}
+
+/**
+ * True when a profile dir's browser lock says a browser may still be using it: the
+ * lock's pid is alive, or (Chromium) it names another host (shared dir, can't judge).
+ * Chromium: SingletonLock -> '<hostname>-<pid>'; Firefox: lock -> '<ip>:+<pid>'.
+ * Download dirs have no lock.
+ */
+function browserStillUsing(path, host) {
+  for (const f of ['SingletonLock', 'lock']) {
+    let t;
+    try { t = readlinkSync(`${path}/${f}`); } catch { continue; }
+    const m = f === 'lock' ? /:\+?(\d+)$/.exec(t) : /^(.*)-(\d+)$/.exec(t);
+    if (!m) continue;
+    if (f !== 'lock' && m[1] !== host) return true;
+    try { process.kill(Number(m.at(-1)), 0); return true; } catch (err) { if (err.code !== 'ESRCH') return true; }
+  }
+  return false;
+}
+
+/**
+ * Remove profile dirs left by launchers that were hard-killed (the pipe tether
+ * kills their Chromium but cannot delete the dir). Matches exactly
+ * swiftbrowse-<pid>-<6 random chars> (Chromium; legacy swiftbrowse-<pid>-<ms>) or swiftbrowse-ff-<pid>-<6 random chars>
+ * (Firefox), or the dl-/ff-dl- download-dir forms of those, and removes it only when that pid is dead (EPERM means alive), and only if no browser lock in it names a live pid or a foreign host.
+ * Dirs only, never processes; old pid-less dirs are never matched. Known limit: a reused pid keeps its dir.
+ * Foreign-host rule: if the hostname changed (renamed machine, container with a random hostname sharing /tmp), a dead launcher's dir is kept forever, a deliberate leak-over-delete tradeoff.
+ * With no argument sweeps both '/tmp' (Chromium profiles) and tmpdir() (download
+ * dirs, Firefox profiles); they differ when TMPDIR is set.
+ * @param {string} [dir]
+ * @param {string} [host] hostname a Chromium lock must name to be judged by its pid (default: this machine's; injectable for tests)
+ */
+export function sweepStaleProfiles(dir, host = hostname()) {
+  if (dir === undefined) {
+    const dirs = process.platform === 'win32' ? [tmpdir()] : ['/tmp', tmpdir()];
+    for (const d of new Set(dirs)) sweepStaleProfiles(d, host);
+    return;
+  }
+  let names = [];
+  try { names = readdirSync(dir); } catch {}
+  for (const name of names) {
+    const m = /^swiftbrowse-(?:(\d+)-\d+|(?:ff-|dl-|ff-dl-)?(\d+)-[A-Za-z0-9]{6})$/.exec(name);
+    const pid = Number(m?.[1] ?? m?.[2]);
+    if (!m || pid === process.pid) continue;
+    try { process.kill(pid, 0); continue; } catch (err) { if (err.code !== 'ESRCH') continue; }
+    if (browserStillUsing(`${dir}/${name}`, host)) continue;
+    try { rmSync(`${dir}/${name}`, { recursive: true, force: true }); } catch {}
+  }
 }
 
 /**
@@ -297,12 +359,14 @@ export async function cleanupBrowser(browser) {
     if (process.platform === 'win32') killTreeSync(browser.process);
     else try { browser.process.kill(); } catch {}
     await exited;
-    // SIGKILL the whole Chromium process group. The parent may have exited
-    // already (above) but renderer/GPU/network children — separate processes
-    // under --site-per-process — can outlive it by seconds, and they hold
-    // profile-dir file handles. Because launch() spawned with detached:true,
-    // the children share Chromium's pgid (not Node's), so process.kill on a
-    // negative PID reaps the whole group without touching anything else.
+  }
+  // SIGKILL the whole Chromium process group — unconditionally, even if the
+  // parent already exited or was already signalled: renderer/GPU/network
+  // children (separate processes under --site-per-process) can outlive it,
+  // and they hold profile-dir file handles. Because launch() spawned with
+  // detached:true, the children share Chromium's pgid (not Node's), so a
+  // negative PID reaps the whole group without touching anything else.
+  if (browser.process?.pid != null) {
     try { process.kill(-browser.process.pid, 'SIGKILL'); } catch {
       // ESRCH = group already gone; anything else is best-effort here.
     }

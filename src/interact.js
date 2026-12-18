@@ -41,6 +41,34 @@ async function getCenter(session, backendNodeId) {
 }
 
 /**
+ * In-page click check (runs with `this` = the node, both engines): null when a click at the
+ * node's centre lands on it, inside it or on an ancestor (or on the element's own <label>), else why the click is blocked: the
+ * element is disabled (`:disabled`, or aria-disabled="true" on it or an ancestor), or a short
+ * description of the element that covers the point. Uses the node's own root and frame-local rect, so it is
+ * right inside iframes and shadow roots. Anything unmeasurable counts as not covered.
+ */
+export const HIT_TEST_FN = `function() {
+  const el = this.nodeType === 1 ? this : this.parentElement;
+  if (!el) return null;
+  if (el.matches(':disabled') || el.closest('[aria-disabled="true"]')) return 'the element is disabled';
+  const r = el.getBoundingClientRect();
+  if (!r.width || !r.height) return null;
+  const root = el.getRootNode();
+  const doc = root.elementFromPoint ? root : el.ownerDocument;
+  const hit = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return null;
+  const lab = hit.closest('label');
+  if (lab && lab.control === el) return null;
+  const cls = hit.getAttribute('class');
+  return 'the point is covered by <' + hit.localName + (cls ? ' class="' + cls.slice(0, 60) + '"' : '') + '> — close the overlay or dialog first (take a snapshot to find it)';
+}`;
+
+/** Throw when HIT_TEST_FN reports a reason the click cannot land (a human's click would not either). */
+export function blockedError(reason) {
+  return new Error(`click blocked: ${reason}`);
+}
+
+/**
  * Click an element by its backendDOMNodeId.
  * Scrolls into view, resolves coordinates, then dispatches mousePressed + mouseReleased.
  *
@@ -50,6 +78,12 @@ async function getCenter(session, backendNodeId) {
 export async function click(session, backendNodeId) {
   try {
     const { x, y } = await getCenter(session, backendNodeId);
+    const blocked = await session.send('DOM.resolveNode', { backendNodeId })
+      .then(({ object }) => session.send('Runtime.callFunctionOn', {
+        objectId: object.objectId, functionDeclaration: HIT_TEST_FN, returnByValue: true,
+      }))
+      .then((r) => r.result.value, () => null); // a failed hit test must not block the click
+    if (blocked) throw blockedError(blocked);
     await session.send('Input.dispatchMouseEvent', {
       type: 'mousePressed', x, y, button: 'left', clickCount: 1,
     });
@@ -69,6 +103,23 @@ export async function click(session, backendNodeId) {
       throw err;
     }
   }
+}
+
+/**
+ * Press and hold the primary button on an element for `ms`, then release. A plain
+ * press at the element's center: no motion, no jitter (humanlike paths do worse
+ * against "Press & Hold" bot walls, which time the hold itself).
+ *
+ * @param {object} session - Session-scoped CDP handle
+ * @param {number} backendNodeId - Backend DOM node ID
+ * @param {number} ms - Hold duration in milliseconds
+ */
+export async function hold(session, backendNodeId, ms) {
+  const { x, y } = await getCenter(session, backendNodeId);
+  await session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+  await session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+  await new Promise((r) => setTimeout(r, ms));
+  await session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
 }
 
 /**

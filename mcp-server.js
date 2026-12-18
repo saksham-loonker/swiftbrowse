@@ -15,6 +15,12 @@
 import { browse, connect } from './src/index.js';
 import { formatReadable } from './src/readable.js';
 import { cleanOld } from './src/output-clean.js';
+import { scopedCookiesForUrl } from './src/auth.js';
+import { isHttpError } from './src/navigation.js';
+import { overNote } from './src/zoom.js';
+import { attachCapture, formatLogs } from './src/capture.js';
+import { parseAllowHosts } from './src/site-lock.js';
+import { env } from './src/env.js';
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -47,6 +53,7 @@ export const TIMEOUTS = {
   press: 15000,
   scroll: 15000,
   hover: 15000,
+  hold: 45000, // up to 30s of holding (HOLD_MAX_MS) plus slack
   select: 15000,
   drag: 15000,
   tabs: 5000,
@@ -121,7 +128,35 @@ export function saveSnapshot(text, { prefix = 'page', ext = 'yml' } = {}) {
 }
 
 let _page = null;
+// Console + network logs belong to the page: a new page starts empty (resetPage, switch_engine, idle release).
+let _logs = { consoleLogs: [], networkLogs: [], pendingRequests: new Map() };
+// A goto's load event is not the page's last request: the first snapshot after it waits
+// once for the network to go quiet (idle 500ms, capped 3s), like consentRecheck does once
+// per navigation. A goto followed by a click pays nothing. Library timing is unchanged.
+let _settlePending = false;
+async function settleOnce(page, settle) {
+  if (!_settlePending) return;
+  _settlePending = false;
+  if (settle === false) return;
+  try { await page.waitForNetworkIdle({ idle: 500, timeout: 3000 }); } catch { /* best-effort: a busy page is snapshotted as it is */ }
+}
 let _pageConnecting = null;
+// Active engine: starts from SWIFTBROWSE_ENGINE, changed at runtime by switch_engine.
+let _engine = env('ENGINE') === 'firefox' ? 'firefox' : 'chromium';
+// Last goto's cookie injection (names/domains/paths only, never values), so an
+// agent can tell "logged out" from "no cookie found" from "the read failed".
+let _lastCookies = null;
+
+/**
+ * Shape the capabilities `cookies` field. Takes cookie objects but copies only
+ * name, domain and path, so a value can never leak into the report.
+ */
+export function cookieReport(url, { cookies = [], error, incognito } = {}) {
+  if (incognito) return { url, injected: 0, incognito: true };
+  const r = { url, injected: cookies.length, cookies: cookies.map((c) => `${c.name} @ ${c.domain}${c.path}`) };
+  if (error) r.error = error;
+  return r;
+}
 
 /**
  * Forget the current session AND close its browser. A bare `_page = null`
@@ -131,6 +166,8 @@ let _pageConnecting = null;
 function resetPage() {
   const p = _page;
   _page = null;
+  _lastCookies = null;
+  _logs = { consoleLogs: [], networkLogs: [], pendingRequests: new Map() };
   if (p) p.close().catch(() => {});
 }
 
@@ -148,7 +185,13 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
  * the page.
  */
 export function waitForDeadline(timeout) {
-  return Math.min(Math.max(TIMEOUTS.wait_for, (timeout || 30000) + 5000), MAX_TIMER_MS);
+  return Math.min(Math.max(TIMEOUTS.wait_for, waitTimeout(timeout) + 5000), MAX_TIMER_MS);
+}
+
+/** wait_for's requested wait in ms. MCP doesn't enforce schema types, so "abc" must not become NaN. */
+export function waitTimeout(timeout) {
+  const n = Number(timeout);
+  return Number.isFinite(n) && n > 0 ? n : 30000;
 }
 
 export function idleMs(raw) {
@@ -158,7 +201,7 @@ export function idleMs(raw) {
   if (!Number.isFinite(n) || n < 0) return DEFAULT;
   return Math.min(n * 60_000, MAX_TIMER_MS);
 }
-const IDLE_MS = idleMs(process.env.SWIFTBROWSE_IDLE_MINUTES ?? process.env.BAREBROWSE_IDLE_MINUTES);
+const IDLE_MS = idleMs(env('IDLE_MINUTES'));
 let _inflight = 0;
 let _idleTimer = null;
 
@@ -170,28 +213,81 @@ function armIdle() {
 }
 
 /**
- * The engine + mode this server is configured to use, derived from env WITHOUT
- * launching a browser. Both engines ship in the library; which one this server
- * drives is fixed at launch by SWIFTBROWSE_ENGINE and cannot change mid-session
- * (one browser is connected and reused across tool calls). Surfaced to the
+ * The engine + mode this server is using, WITHOUT launching a browser. Both
+ * engines ship in the library; the starting engine is SWIFTBROWSE_ENGINE and the
+ * `switch_engine` tool changes it at runtime (one browser is connected and
+ * reused across tool calls; a switch replaces it). Surfaced to the
  * agent via `initialize.instructions`, the `capabilities` tool, and the `browse`
  * tool description so the Firefox engine is discoverable — it was invisible
  * before, and a session concluded (wrongly) that only Chromium was supported.
  */
 function engineInfo() {
-  const engine = (process.env.SWIFTBROWSE_ENGINE ?? process.env.BAREBROWSE_ENGINE) === 'firefox' ? 'firefox' : 'chromium';
-  const mode = (process.env.SWIFTBROWSE_MODE ?? process.env.BAREBROWSE_MODE) || 'hybrid';
-  const incognito = (process.env.SWIFTBROWSE_INCOGNITO ?? process.env.BAREBROWSE_INCOGNITO) === '1';
+  const engine = _engine;
+  const mode = env('MODE') || 'hybrid';
+  const incognito = env('INCOGNITO') === '1';
   return {
     activeEngine: engine,
     mode,
     incognito,
     availableEngines: ['chromium', 'firefox'],
-    // Engine is chosen once at server launch — the agent cannot switch it.
+    // SWIFTBROWSE_ENGINE only sets the starting engine; the agent can switch.
     switchEngine:
-      "To use the other engine, restart the MCP server with SWIFTBROWSE_ENGINE=firefox "
-      + "(or unset it for the chromium default). It cannot be changed during a session.",
+      'To use the other engine, call the "switch_engine" tool (the page, tabs and refs are lost; '
+      + 'takes a few seconds). SWIFTBROWSE_ENGINE sets the starting engine.',
   };
+}
+
+// --- Access tier + site lock (env, fixed at server start) ---
+//
+// SWIFTBROWSE_TIER = r | rw | rwx (default rwx = everything). r: read the web
+// (navigate, observe); rw: + interact (click/type/...); rwx: + upload and eval.
+// Every tool has an explicit tier; a tool missing from the map is rwx, so a
+// new tool is hidden from restricted tiers until someone classifies it.
+const HOLD_MAX_MS = 30000;
+const TIER_RANK = { r: 0, rw: 1, rwx: 2 };
+export const TOOL_TIER = {
+  browse: 'r', goto: 'r', back: 'r', forward: 'r', reload: 'r', scroll: 'r',
+  snapshot: 'r', readable: 'r', screenshot: 'r', pdf: 'r', wait_for: 'r', tabs: 'r',
+  capabilities: 'r', assess: 'r', logs: 'r', text: 'r', extract: 'r', links: 'r', table: 'r',
+  click: 'rw', type: 'rw', press: 'rw', select: 'rw', drag: 'rw', hover: 'rw', hold: 'rw', switch_engine: 'rw',
+  upload: 'rwx', eval: 'rwx',
+};
+
+// MCP annotation hints, classified next to the tier map: read tools whose repeat call is a no-op,
+// and state-changing tools that are still non-destructive.
+const IDEMPOTENT_READS = new Set(['snapshot', 'readable', 'screenshot', 'pdf', 'tabs', 'capabilities', 'wait_for', 'text', 'extract', 'links', 'table']);
+const NON_DESTRUCTIVE = new Set(['hover', 'switch_engine']);
+
+/** @param {string} name */
+export function toolTier(name) { return TOOL_TIER[name] ?? 'rwx'; }
+
+/** Parse SWIFTBROWSE_TIER. Unset/empty = rwx; anything else must be exact, or it throws (never widen on a typo). */
+export function parseTier(v) {
+  if (v === undefined || v === '') return 'rwx';
+  if (!Object.hasOwn(TIER_RANK, v)) throw new Error(`SWIFTBROWSE_TIER must be r, rw or rwx (got ${JSON.stringify(v)})`);
+  return v;
+}
+
+/** Parse SWIFTBROWSE_ALLOW (comma list of hosts). Unset/blank = no lock (null); a bad entry throws. */
+export function parseAllowEnv(v) {
+  if (v === undefined || !v.trim()) return null;
+  try { return parseAllowHosts(v.split(',')); }
+  catch (e) { throw new Error(`SWIFTBROWSE_ALLOW: ${e.message}`); }
+}
+
+/** Read + validate the tier/site-lock env. Throws on bad config. */
+function readAccess() {
+  return { tier: parseTier(env('TIER')), allowHosts: parseAllowEnv(env('ALLOW')) };
+}
+
+/** MCP tool hints derived from the tier: r = read-only; rw/rwx change state (hover and switch_engine non-destructively). */
+function annotationsFor(name) {
+  if (toolTier(name) === 'r') {
+    const a = { readOnlyHint: true, openWorldHint: name !== 'capabilities' };
+    if (IDEMPOTENT_READS.has(name)) a.idempotentHint = true;
+    return a;
+  }
+  return { readOnlyHint: false, destructiveHint: !NON_DESTRUCTIVE.has(name), openWorldHint: true };
 }
 
 async function getPage() {
@@ -206,17 +302,27 @@ async function getPage() {
   // Incognito is a launch-time setting like engine/mode: the session persists
   // across tool calls, so it's an env var (SWIFTBROWSE_INCOGNITO=1), not a
   // per-request flag. Skips all auth injection for a clean, logged-out session.
-  const incognito = (process.env.SWIFTBROWSE_INCOGNITO ?? process.env.BAREBROWSE_INCOGNITO) === '1';
-  const connectOpts = (process.env.SWIFTBROWSE_ENGINE ?? process.env.BAREBROWSE_ENGINE) === 'firefox'
-    ? { engine: 'firefox', mode: (process.env.SWIFTBROWSE_MODE ?? process.env.BAREBROWSE_MODE) || 'hybrid', incognito }
-    : { mode: (process.env.SWIFTBROWSE_MODE ?? process.env.BAREBROWSE_MODE) || 'hybrid', incognito };
-  _pageConnecting = connect(connectOpts);
+  const incognito = env('INCOGNITO') === '1';
+  const { allowHosts } = readAccess();
+  const connectOpts = _engine === 'firefox'
+    ? { engine: 'firefox', mode: env('MODE') || 'hybrid', incognito, allowHosts }
+    : { mode: env('MODE') || 'hybrid', incognito, allowHosts };
+  // _pageConnecting spans connect AND capture wiring: a switch/reset that awaits it
+  // must see _page already assigned, or it has nothing to close and the browser leaks.
+  _pageConnecting = (async () => {
+    const page = await connect(connectOpts);
+    try {
+      _logs = { consoleLogs: [], networkLogs: [], pendingRequests: new Map() };
+      await attachCapture(page, _logs);
+    } catch (err) {
+      await page.close().catch(() => {});
+      throw err;
+    }
+    _page = page;
+    return page;
+  })();
   try {
-    _page = await _pageConnecting;
-    return _page;
-  } catch (err) {
-    _page = null;
-    throw err;
+    return await _pageConnecting;
   } finally {
     _pageConnecting = null;
   }
@@ -248,8 +354,9 @@ export const TOOLS = [
       properties: {
         url: { type: 'string', description: 'URL to browse' },
         mode: { type: 'string', enum: ['headless', 'headed', 'hybrid'], description: 'Browser mode (default: headless)' },
-        pruneMode: { type: 'string', enum: ['act', 'read'], description: 'Pruning mode. "act" (default) keeps interactive elements and short labels — best for clicking/filling. "read" keeps paragraphs, headings, and long text — best for articles, docs, and content extraction. If the page is content-heavy and act-mode returns mostly empty, retry with "read".' },
+        pruneMode: { type: 'string', enum: ['act', 'read', 'data'], description: 'Pruning mode. "act" (default) keeps interactive elements and short labels — best for clicking/filling. "read" keeps paragraphs, headings, and long text — best for articles, docs, and content extraction. If the page is content-heavy and act-mode returns mostly empty, retry with "read". "data": one line per record — tables with headers, repeated items grouped; for data pages, not articles. Output starts with a legend line; read it as: table rows `row "<label>": <column>: <value> · …`, groups `<label>: a, b, c`, and a title line followed by detail lines is one block up to the next title line. Main content only: use "act" for menus and page controls.' },
         incognito: { type: 'boolean', description: 'Clean, unauthenticated session: skip cookie injection so the page loads logged-out (default: false).' },
+        links: { type: 'boolean', description: 'Show each link\'s absolute URL after its name: link "name" <url> [ref=N]. Default off.' },
         maxChars: { type: 'number', description: 'Max chars to return inline. Larger snapshots are saved to .swiftbrowse/ and a file path is returned instead. Default: 30000.' },
       },
       required: ['url'],
@@ -257,7 +364,7 @@ export const TOOLS = [
   },
   {
     name: 'goto',
-    description: 'Open URL in a persistent interactive browser session (pair with snapshot/click/type/press for multi-step flows). Use when the task needs clicking, typing, or form submission. Injects auth cookies. Returns ok — call snapshot to observe.',
+    description: 'Open URL in a persistent interactive browser session (pair with snapshot/click/type/press for multi-step flows). Use when the task needs clicking, typing, or form submission. Injects auth cookies. Returns ok — call snapshot to observe. A non-2xx page answers `ok (HTTP 404)` and the snapshot starts with an [HTTP …] warning line; an unreachable host (DNS, refused, TLS) is an error.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -268,12 +375,20 @@ export const TOOLS = [
   },
   {
     name: 'snapshot',
-    description: 'Get the current ARIA snapshot of the session page. Returns a YAML-like tree with [ref=N] markers on interactive elements.',
+    description: 'Get the current ARIA snapshot of the session page. Returns a YAML-like tree with [ref=N] markers on interactive elements. Big pages: start with map:true (an outline of the page\'s boxes: header, main, lists, tables… each with a ref and a size), then call again with within=<ref or name> to read just the box you need, in any pruneMode. A page over maxChars returns that map for you instead of the content (the full snapshot is also saved to a file); pass full:true to get the file path alone.',
     inputSchema: {
       type: 'object',
       properties: {
-        pruneMode: { type: 'string', enum: ['act', 'read'], description: 'Pruning mode. "act" (default) keeps interactive elements and short labels — best for clicking/filling. "read" keeps paragraphs, headings, and long text — best for articles, docs, and content extraction. If a previous snapshot looked empty on a content-heavy page, retry with "read".' },
-        maxChars: { type: 'number', description: 'Max chars to return inline. Larger snapshots are saved to .swiftbrowse/ and a file path is returned instead. Default: 30000.' },
+        pruneMode: { type: 'string', enum: ['act', 'read', 'data'], description: 'Pruning mode. "act" (default) keeps interactive elements and short labels — best for clicking/filling. "read" keeps paragraphs, headings, and long text — best for articles, docs, and content extraction. If a previous snapshot looked empty on a content-heavy page, retry with "read". "data": one line per record — tables with headers, repeated items grouped; for data pages, not articles. Output starts with a legend line; read it as: table rows `row "<label>": <column>: <value> · …`, groups `<label>: a, b, c`, and a title line followed by detail lines is one block up to the next title line. Main content only: use "act" for menus and page controls.' },
+        links: { type: 'boolean', description: 'Show each link\'s absolute URL after its name: link "name" <url> [ref=N]. Default off.' },
+        map: { type: 'boolean', description: 'Return an outline of the page\'s big boxes instead of content: `- list "Issues" [ref=40] (14.9k chars)`, nested, one line each. Unnamed boxes show the heading before them: `list after "Other flights"`. Size is the box\'s text in "data" mode. A grid of alike cards (products, listings, videos) shows as `group ×18 (6.3k chars) [ref=N]`; within=<that ref> zooms it. Costs 1-2% of the page; use it to pick a box for within.' },
+        within: {
+          anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'number' }] } }],
+          description: 'Zoom: return only this box, as if it were the whole page (works with every pruneMode and links). A ref from the map (e.g. 40; refs change on every snapshot, so use one from the latest map), a role (table), a role and its exact name (list "Issues"), or an unnamed box by the heading right before it (list after "Other flights"). An array returns several boxes, in page order. If two or more boxes match you get the map back with the matches marked; if none match, an error. A ref whose element is gone is an error: take a fresh map. Refs only hold until the next snapshot or navigation, and a ref from an older map can point at a different box; for anything you store or hardcode, use names (list "Issues", list after "Top flights"), which are stable across reloads.',
+        },
+        settle: { type: 'boolean', description: 'The first snapshot after a goto waits once for the network to go quiet (up to 3s, about 0.5s on a finished page) so late-loading content is in it. Pass false to snapshot immediately. Default: true.' },
+        full: { type: 'boolean', description: 'Skip the automatic map: a snapshot over maxChars is saved to a file and only the path is returned (the old behavior). Ignored when within or map is set.' },
+        maxChars: { type: 'number', description: 'Max chars to return inline. A larger snapshot is saved to .swiftbrowse/ in full and the map of the page is returned instead (or just the file path with full:true). Default: 30000.' },
       },
     },
   },
@@ -445,8 +560,46 @@ export const TOOLS = [
     },
   },
   {
+    name: 'hold',
+    description: 'Press and hold an element by ref for a duration, then release: for "Press & Hold" bot challenges (a snapshot marked [BOT CHALLENGE DETECTED] whose iframe holds a "Press & Hold" button). Plain press, no mouse motion. Default 10s, max 30s; give the challenge a little over its stated time (about 12s works on Walmart). Returns ok; snapshot afterwards to see whether the page let you through.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Element ref from snapshot' },
+        ms: { type: 'number', description: 'Hold duration in milliseconds (default 10000, max 30000)' },
+      },
+      required: ['ref'],
+    },
+  },
+  {
+    name: 'switch_engine',
+    description: 'Switch the browser engine (chromium or firefox) without restarting the MCP server. LOSES all in-session state: the current page, tabs, refs, and any logins or form state made inside the session. Logins from your real browser are re-injected on the next goto. Costs a few seconds (about 2s to chromium, 4-5s to firefox) as the new browser launches on your next call. After switching, call goto. Same engine as the active one is a no-op.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        engine: { type: 'string', enum: ['chromium', 'firefox'], description: 'Engine to switch to' },
+      },
+      required: ['engine'],
+    },
+  },
+  {
+    name: 'logs',
+    description: 'Read the page\'s console or network log, for debugging a page or your own app: console errors (including uncaught exceptions and unhandled rejections) and failed requests. One line per entry, oldest first. Logs accumulate since the browser opened or the last clear; a released or switched browser starts empty.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['console', 'network'], description: 'Which log to read' },
+        level: { type: 'string', description: 'Console only: keep one type, e.g. "error", "warning", "log"' },
+        failed: { type: 'boolean', description: 'Network only: keep failed requests (status 0 or >= 400)' },
+        clear: { type: 'boolean', description: 'Empty this log after reading it' },
+        maxChars: { type: 'number', description: 'Max chars to return. Over it, the newest entries are kept and the dropped count is stated. Default: 30000.' },
+      },
+      required: ['kind'],
+    },
+  },
+  {
     name: 'capabilities',
-    description: 'Report which browser engine this session drives (chromium or firefox) and what it can do — no navigation, no side effects. Use it to answer "can this drive Firefox?" or "is this an authenticated session?". Returns the active engine + mode, that both engines are supported, how to switch (a server-restart env var; the engine is fixed for a running session), and, if a page is already open, its live capability flags.',
+    description: 'Report which browser engine this session drives (chromium or firefox) and what it can do — no navigation, no side effects. Use it to answer "can this drive Firefox?" or "is this an authenticated session?". Returns the active engine + mode, that both engines are supported, how to switch (the switch_engine tool), and, if a page is already open, its live capability flags. Also returns `cookies`: the cookie injection of the last goto as { url, injected, cookies: ["name @ domain/path", ...], error? } (names, domains and paths only, never values; { url, injected: 0, incognito: true } under incognito; null before any goto or after the browser is released). Use it to tell "logged out" from "no cookie found" from "the cookie read failed".',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
@@ -455,7 +608,7 @@ export const TOOLS = [
 // Runtime.evaluate in the user's authenticated session lets an agent read
 // cookies/localStorage, dispatch arbitrary events, hit any endpoint, etc.
 // Off by default; flip SWIFTBROWSE_MCP_EVAL=1 to enable.
-if ((process.env.SWIFTBROWSE_MCP_EVAL ?? process.env.BAREBROWSE_MCP_EVAL) === '1') {
+if (env('MCP_EVAL') === '1') {
   TOOLS.push({
     name: 'eval',
     description: 'Run a JavaScript expression in the current page and return the result. POWERFUL: full access to the authenticated session — DOM, cookies, localStorage, fetch. Enabled because SWIFTBROWSE_MCP_EVAL=1 is set.',
@@ -486,6 +639,8 @@ if (assessFn) {
   });
 }
 
+for (const t of TOOLS) t.annotations = annotationsFor(t.name);
+
 async function handleToolCall(name, args) {
   switch (name) {
     case 'text': case 'extract': case 'links': case 'table': return withRetry(async () => {
@@ -499,6 +654,9 @@ async function handleToolCall(name, args) {
       // Introspection only — must NOT launch a browser. Report the configured
       // engine from env; if a page is already connected, attach its live flags.
       const info = engineInfo();
+      const access = readAccess();
+      info.tier = access.tier;
+      info.allowHosts = access.allowHosts;
       if (_page) {
         info.connected = true;
         info.capabilities = _page.capabilities;
@@ -506,12 +664,24 @@ async function handleToolCall(name, args) {
         info.connected = false;
         info.capabilities = null; // populated on first navigation
       }
+      info.cookies = _lastCookies; // null until a goto
       return info;
+    }
+    case 'switch_engine': {
+      const target = args.engine;
+      if (target !== 'chromium' && target !== 'firefox') throw new Error('engine must be "chromium" or "firefox"');
+      if (target === _engine) return `already on ${target}; nothing changed`;
+      // A launch in progress would land as _page with the old engine after the
+      // switch. Let it finish (its outcome is irrelevant), then close it.
+      if (_pageConnecting) await _pageConnecting.catch(() => {});
+      resetPage();
+      _engine = target;
+      return `switched to ${target} — the previous page, tabs and refs are gone; call goto`;
     }
     case 'browse': {
       let timer;
       const text = await Promise.race([
-        browse(args.url, { mode: args.mode, pruneMode: args.pruneMode, incognito: args.incognito ?? engineInfo().incognito, engine: process.env.SWIFTBROWSE_ENGINE ?? process.env.BAREBROWSE_ENGINE }),
+        browse(args.url, { mode: args.mode, pruneMode: args.pruneMode, incognito: args.incognito ?? engineInfo().incognito, engine: _engine, links: args.links, allowHosts: readAccess().allowHosts ?? undefined }),
         new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('browse timed out after 60s')), 60000); }),
       ]);
       clearTimeout(timer);
@@ -524,17 +694,42 @@ async function handleToolCall(name, args) {
     }
     case 'goto': return withRetry(async () => {
       const page = await getPage();
-      try { await page.injectCookies(args.url); } catch {}
-      await page.goto(args.url);
-      return 'ok';
+      if (env('INCOGNITO') === '1') {
+        _lastCookies = cookieReport(args.url, { incognito: true });
+      } else {
+        let cookies = [];
+        let error;
+        try { cookies = scopedCookiesForUrl(args.url); } catch (e) { error = e.message; }
+        try { await page.injectCookies(args.url); } catch (e) { error ??= e.message; }
+        _lastCookies = cookieReport(args.url, { cookies, error });
+      }
+      const { status } = await page.goto(args.url);
+      _settlePending = true;
+      return isHttpError(status) ? `ok (HTTP ${status})` : 'ok';
     }, TIMEOUTS.goto);
+    case 'logs': {
+      const sink = args.kind === 'console' ? _logs.consoleLogs : args.kind === 'network' ? _logs.networkLogs : null;
+      if (!sink) throw new Error('kind must be "console" or "network"');
+      const text = formatLogs(args.kind, sink, { level: args.level, failed: args.failed, maxChars: args.maxChars ?? MAX_CHARS_DEFAULT });
+      if (args.clear) sink.length = 0;
+      return text;
+    }
     case 'snapshot': return withRetry(async () => {
       const page = await getPage();
-      const text = await page.snapshot(args.pruneMode ? { mode: args.pruneMode } : undefined);
+      await settleOnce(page, args.settle);
+      const zoomed = args.map || args.within != null;
+      const text = await page.snapshot(args.pruneMode || args.links || zoomed
+        ? { mode: args.pruneMode, links: args.links, map: args.map, within: args.within } : undefined);
       const limit = args.maxChars ?? MAX_CHARS_DEFAULT;
       if (text.length > limit) {
         const file = saveSnapshot(text);
-        return `Snapshot (${text.length} chars) saved to ${file}`;
+        const saved = `Snapshot (${text.length} chars) saved to ${file}`;
+        if (zoomed && !args.full) return `${saved}. ${overNote(args.within != null ? 'zoom' : 'map', text.length, limit)}`;
+        if (zoomed || args.full) return saved;
+        // Over the cap and the agent chose nothing: hand back the map (a few % of the page) to zoom from.
+        const map = await page.snapshot({ links: args.links, map: true });
+        if (map.length > limit) return saved;
+        return `${saved}. Over maxChars (${limit}), so here is the map of the page; call snapshot with within=<ref or name> to read one box (an array takes several), or full:true for the path alone.\n${map}`;
       }
       return text;
     }, TIMEOUTS.snapshot);
@@ -619,7 +814,7 @@ async function handleToolCall(name, args) {
     }, TIMEOUTS.screenshot);
     case 'wait_for': return withRetry(async () => {
       const page = await getPage();
-      await page.waitFor({ text: args.text, selector: args.selector, timeout: args.timeout });
+      await page.waitFor({ text: args.text, selector: args.selector, timeout: waitTimeout(args.timeout) });
       return 'ok';
     }, waitForDeadline(args.timeout), { retry: false });
     case 'tabs': return withRetry(async () => {
@@ -641,11 +836,17 @@ async function handleToolCall(name, args) {
       await page.hover(args.ref);
       return 'ok';
     }, TIMEOUTS.hover, { retry: false });
+    case 'hold': return withRetry(async () => {
+      const page = await getPage();
+      const ms = Math.min(Math.max(Number(args.ms) || 10000, 0), HOLD_MAX_MS);
+      await page.hold(args.ref, ms);
+      return 'ok';
+    }, TIMEOUTS.hold, { retry: false });
     case 'eval': {
       // Only reachable when SWIFTBROWSE_MCP_EVAL=1 — the tool isn't registered
       // otherwise, but this guard is the second line of defense in case the
       // env var changes between tools/list and tools/call.
-      if ((process.env.SWIFTBROWSE_MCP_EVAL ?? process.env.BAREBROWSE_MCP_EVAL) !== '1') {
+      if (env('MCP_EVAL') !== '1') {
         throw new Error('eval is disabled. Set SWIFTBROWSE_MCP_EVAL=1 to enable.');
       }
       return withRetry(async () => {
@@ -727,6 +928,10 @@ async function handleMessage(msg) {
 
   if (method === 'initialize') {
     const e = engineInfo();
+    const { tier, allowHosts } = readAccess();
+    const access = (tier === 'r' ? ' Access tier: read-only (no clicking, typing or uploading).'
+      : tier === 'rw' ? ' Access tier: read/write (no upload or eval).' : '')
+      + (allowHosts ? ` Navigation is restricted to: ${allowHosts.join(', ')}.` : '');
     return jsonrpcResponse(id, {
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
@@ -736,7 +941,7 @@ async function handleMessage(msg) {
       instructions:
         `swiftbrowse drives a real browser. Active engine: ${e.activeEngine} (mode: ${e.mode}). `
         + `Both chromium and firefox are supported; ${e.switchEngine} `
-        + `Call the "capabilities" tool for the live engine + feature set.`,
+        + `Call the "capabilities" tool for the live engine + feature set.${access}`,
     });
   }
 
@@ -749,7 +954,8 @@ async function handleMessage(msg) {
     // active engine (and that both are supported) is visible without a call.
     const e = engineInfo();
     const note = ` [Active engine: ${e.activeEngine}; chromium + firefox both supported — ${e.switchEngine}]`;
-    const tools = TOOLS.map((t) =>
+    const { tier } = readAccess();
+    const tools = TOOLS.filter((t) => TIER_RANK[toolTier(t.name)] <= TIER_RANK[tier]).map((t) =>
       t.name === 'browse' ? { ...t, description: t.description + note } : t);
     return jsonrpcResponse(id, { tools });
   }
@@ -759,6 +965,8 @@ async function handleMessage(msg) {
     _inflight++;
     clearTimeout(_idleTimer);
     try {
+      // A tool above the tier answers exactly like one that doesn't exist.
+      if (TIER_RANK[toolTier(name)] > TIER_RANK[readAccess().tier]) throw new Error(`Unknown tool: ${name}`);
       const result = await handleToolCall(name, args || {});
       return jsonrpcResponse(id, {
         content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result) }],
@@ -789,6 +997,11 @@ async function handleMessage(msg) {
 // runStdio() explicitly. Tests import TIMEOUTS/TOOLS without calling it.
 
 export function runStdio() {
+  // Fail closed: a bad tier or allow list must stop the server, never fall back to rwx / no lock.
+  try { readAccess(); } catch (e) {
+    process.stderr.write(`swiftbrowse mcp: ${e.message}\n`);
+    process.exit(1);
+  }
   cleanOld(OUTPUT_DIR);
   // One-line startup banner to stderr (stderr because stdout is the JSON-RPC
   // channel — must not contain non-JSON-RPC bytes). Captured by Claude Code's

@@ -18,9 +18,10 @@ import { killTreeSync } from './process-tree.js';
  */
 
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { sweepStaleProfiles } from './chromium.js';
 
 /** Block the current thread for `ms` (sync, for the 'exit' reaper). */
 function sleepSync(ms) {
@@ -56,6 +57,8 @@ function registerExitHandlers() {
     process.once(sig, () => { reapAllSync(); process.kill(process.pid, sig); });
   }
 }
+
+const SETPRIV = ['/usr/bin/setpriv', '/bin/setpriv'];
 
 const CANDIDATES = [
   ...(process.platform === 'win32' ? [
@@ -110,7 +113,9 @@ export function findFirefox() {
 export async function launchFirefox(opts = {}) {
   const binary = opts.binary || findFirefox();
   const port = opts.port || 0;
-  const profileDir = mkdtempSync(join(tmpdir(), 'swiftbrowse-ff-'));
+  // Always our own profile: sweep dirs of hard-killed launchers, then pid-tag ours.
+  sweepStaleProfiles();
+  const profileDir = mkdtempSync(join(tmpdir(), `swiftbrowse-ff-${process.pid}-`));
 
   // Proxy + prompt-suppressing prefs go in user.js (read at profile load).
   const prefs = [
@@ -174,34 +179,51 @@ export async function launchFirefox(opts = {}) {
   args.push('about:blank');
 
   // detached:true → own process group, so cleanup can signal the whole tree.
-  const child = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: !opts.headed });
-
-  // Firefox prints the BiDi endpoint to stderr. Wait for it (or die trying).
-  let wsUrl;
-  try {
-  wsUrl = await new Promise((resolve, reject) => {
-    let buf = '';
-    const timeout = setTimeout(() => reject(new Error(`Firefox BiDi did not start within 20s. stderr: ${buf}`)), 20000);
-    const scan = (chunk) => {
-      buf = (buf + chunk.toString()).slice(-65536);
-      const m = buf.match(/WebDriver BiDi listening on (ws:\/\/\S+)/);
-      if (m) { clearTimeout(timeout); resolve(m[1].replace(/\/?$/, '') + '/session'); }
-    };
-    child.stderr.on('data', scan);
-    child.stdout.on('data', scan);
-    child.on('error', (err) => { clearTimeout(timeout); reject(new Error(`Failed to launch Firefox: ${err.message}`)); });
-    child.on('exit', (code) => {
-      clearTimeout(timeout);
-      if (!buf.includes('WebDriver BiDi')) reject(new Error(`Firefox exited with code ${code}. stderr: ${buf}`));
-    });
+  //
+  // Parent-death tether: Firefox has no --remote-debugging-pipe, so a SIGKILLed
+  // or crashed Node parent (no exit handler runs) would orphan it. On Linux we
+  // exec it through util-linux `setpriv --pdeathsig SIGKILL`: setpriv execs
+  // Firefox (child.pid stays Firefox's pid) and the kernel SIGKILLs it when this
+  // process dies; its children follow. Without setpriv (or off Linux) we spawn
+  // exactly as before and a hard kill still orphans it.
+  // A setuid wrapper (e.g. Snap's snap-confine) clears pdeathsig on exec, so a Snap
+  // Firefox can still be orphaned even with setpriv; the stale-profile sweep keeps
+  // its profile dir while it runs (it checks the browser lock).
+  const setpriv = process.platform === 'linux' && SETPRIV.find(existsSync);
+  const child = spawn(setpriv || binary, setpriv ? ['--pdeathsig', 'SIGKILL', binary, ...args] : args, {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    // Windows has no process groups to signal; the tree is reaped by process-tree.js.
+    detached: process.platform !== 'win32',
+    windowsHide: !opts.headed,
   });
 
+  // Not in activeBrowsers yet, so nothing else would reap it: any failure
+  // before registration must kill the process group and remove the profile.
+  let wsUrl, actualPort;
+  try {
+    // Firefox prints the BiDi endpoint to stderr. Wait for it (or die trying).
+    wsUrl = await new Promise((resolve, reject) => {
+      let buf = '';
+      const timeout = setTimeout(() => reject(new Error(`Firefox BiDi did not start within 20s. stderr: ${buf}`)), 20000);
+      const scan = (chunk) => {
+        buf = (buf + chunk.toString()).slice(-65536); // bounded: stderr can be chatty
+        const m = buf.match(/WebDriver BiDi listening on (ws:\/\/\S+)/);
+        if (m) { clearTimeout(timeout); resolve(m[1].replace(/\/?$/, '') + '/session'); }
+      };
+      child.stderr.on('data', scan);
+      child.stdout.on('data', scan);
+      child.on('error', (err) => { clearTimeout(timeout); reject(new Error(`Failed to launch Firefox: ${err.message}`)); });
+      child.on('exit', (code) => {
+        clearTimeout(timeout);
+        if (!buf.includes('WebDriver BiDi')) reject(new Error(`Firefox exited with code ${code}. stderr: ${buf}`));
+      });
+    });
+
+    actualPort = parseInt(new URL(wsUrl.replace('/session', '')).port, 10);
   } catch (err) {
     await cleanupFirefox({ process: child, ownedProfileDir: profileDir });
     throw err;
   }
-
-  const actualPort = parseInt(new URL(wsUrl.replace('/session', '')).port, 10);
   const browser = { wsUrl, process: child, port: actualPort, ownedProfileDir: profileDir };
 
   registerExitHandlers();

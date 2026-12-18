@@ -1,9 +1,3 @@
----
-name: swiftbrowse
-description: Browser automation using the user's real browser with real cookies. Handles consent walls, login sessions, and bot detection automatically.
-allowed-tools: Bash(swiftbrowse:*)
----
-
 # swiftbrowse CLI — Browser Automation for Agents
 
 Browse any URL using the user's real browser with real cookies. Returns pruned ARIA snapshots (40-90% smaller than raw) with `[ref=N]` markers for interaction. Handles cookie consent, login sessions, JS dialogs, and bot detection automatically.
@@ -18,7 +12,7 @@ swiftbrowse snapshot                    # See result
 swiftbrowse close                       # End session
 ```
 
-All output files go to `.swiftbrowse/` in the current directory. Read them with the Read tool when needed.
+All output files go to `.swiftbrowse/` in the current directory. Read them with the Read tool when needed. Output files older than 7 days are removed automatically at `open`; saved state files (`state-*.json`) are kept.
 
 ## Commands
 
@@ -51,13 +45,14 @@ and preserves it on close. Use `--incognito` to skip authentication injection.
 - `--mode=headless|headed|hybrid` — Browser mode (default: headless)
 - `--no-cookies` — Skip cookie injection
 - `--browser=firefox|chromium` — Cookie source
-- `--prune-mode=act|read` — Default pruning mode
+- `--prune-mode=act|read|data` — Default pruning mode
 - `--timeout=N` — Navigation timeout in ms
 - `--proxy=URL` — HTTP/SOCKS proxy server
 - `--viewport=WxH` — Viewport size (e.g. 1280x720)
 - `--storage-state=FILE` — Load cookies/localStorage from JSON file
 - `--block-private-network` — SSRF guard: refuse loopback / RFC-1918 / link-local / cloud-metadata hosts (v0.11.0)
 - `--upload-dir=DIR` — Sandbox uploads to DIR; reject files outside it (v0.11.0)
+- `--allow-hosts=a.com,*.b.org` — Site lock: top-level navigation only to these hosts (`*.host` = subdomains); others fail with `NAV_BLOCKED`. Subresources and iframes are not locked. Also on `browse`.
 
 > Security (v0.11.0): `file:`/`chrome:`/etc. navigation is blocked by default, and the daemon requires a per-session token (handled transparently by the CLI). Snapshots and saved state are written owner-only (`0600`).
 
@@ -65,11 +60,17 @@ and preserves it on close. Use `--incognito` to skip authentication injection.
 
 | Command | Output |
 |---------|--------|
-| `swiftbrowse goto <url>` | Navigates, waits for load, dismisses consent. Prints "ok". |
+| `swiftbrowse goto <url>` | Navigates, waits for load, dismisses consent. Prints "ok", or "ok (HTTP 404)" for a non-2xx page (the next snapshot starts with an `[HTTP 404 …]` warning). Unreachable host: error. |
 | `swiftbrowse back` | Go back in browser history. |
 | `swiftbrowse forward` | Go forward in browser history. |
 | `swiftbrowse snapshot` | ARIA snapshot → `.swiftbrowse/page-<timestamp>.yml` |
 | `swiftbrowse snapshot --mode=read` | Read mode: keeps all text (for content extraction) |
+| `swiftbrowse snapshot --mode=data` | Data mode: one line per record (table rows with headers, repeated items grouped). For data pages, not articles. Main content only; use `act` for menus and page controls. |
+| `swiftbrowse snapshot --links` | Add each link's absolute URL after its name: `link "title" <https://…> [ref=N]` (combine with `--mode`; also on `browse <url> --links`). `javascript:` and same-page `#` links get none. |
+| `swiftbrowse snapshot --map` | Outline of the page's big boxes (lists, tables, main, …), each with a ref and a size. Cheap (1-2% of the page): use it on big pages, then zoom. A grid of alike cards (products, listings, videos) shows as `group ×18 (6.3k chars) [ref=N]`: zoom it with `--within=<that ref>`. |
+| `swiftbrowse snapshot --within=<box>` | Only that box, as if it were the page. `<box>` = a ref from the map, a role (`table`), `role "name"` (`--within='list "Issues"'`), or an unnamed box by its heading (`--within='list after "Other flights"'`). Repeat the flag for several boxes (page order). Combine with `--mode` / `--links`. Several matches: the map comes back with the matches marked; none: error. |
+| `swiftbrowse snapshot --no-settle` | The first snapshot after a `goto` waits once for the network to go quiet (up to 3s) so late-loading content is in it; this skips the wait. |
+| `swiftbrowse snapshot --full` | A snapshot over `--max-chars` (default 30000) is saved in full and the map is printed after the path; `--full` prints the path alone. |
 | `swiftbrowse readable` | Clean article text → `.swiftbrowse/article-<timestamp>.txt`. For reading/summarising articles (news, blogs, docs); falls back to snapshot on non-articles. |
 | `swiftbrowse screenshot` | Screenshot → `.swiftbrowse/screenshot-<timestamp>.png` |
 | `swiftbrowse pdf [--landscape]` | PDF export → `.swiftbrowse/page-<timestamp>.pdf` |
@@ -84,6 +85,7 @@ and preserves it on close. Use `--incognito` to skip authentication injection.
 | `swiftbrowse press <key>` | Press key: Enter, Tab, Escape, Backspace, Delete, arrows, Space |
 | `swiftbrowse scroll <deltaY>` | Scroll page (positive=down, negative=up) |
 | `swiftbrowse hover <ref>` | Hover over element (triggers tooltips) |
+| `swiftbrowse hold <ref> [ms]` | Press and hold (default 10000, max 30000), for "Press & Hold" bot challenges |
 | `swiftbrowse select <ref> <value>` | Select dropdown option |
 | `swiftbrowse drag <fromRef> <toRef>` | Drag element to another element |
 | `swiftbrowse upload <ref> <files..>` | Upload file(s) to a file input element |
@@ -107,6 +109,7 @@ and preserves it on close. Use `--incognito` to skip authentication injection.
 | `swiftbrowse network-log --failed` | Only failed/4xx/5xx requests |
 | `swiftbrowse dialog-log` | JS dialog log → `.swiftbrowse/dialogs-<timestamp>.json` |
 | `swiftbrowse save-state` | Cookies + localStorage → `.swiftbrowse/state-<timestamp>.json` |
+| `swiftbrowse switch-engine <chromium\|firefox>` | Swap the session's browser engine in place; page, tabs and refs are lost, so `goto` again |
 
 **wait-for flags:**
 - `--text=STRING` — Wait for text to appear in page body
@@ -134,14 +137,15 @@ The snapshot is a YAML-like ARIA tree. Each line is one node:
 2. `swiftbrowse snapshot` — observe page (read the .yml file)
 3. Decide action based on snapshot content
 4. `swiftbrowse click/type/fill/press/scroll/drag/upload <ref>` — act
-5. `swiftbrowse snapshot` — observe result (refs are now different!)
+5. `swiftbrowse snapshot` — observe the result (refs stay the same until a navigation)
 6. Repeat 3-5 until goal achieved
 7. `swiftbrowse close` — clean up
 
 ## Tips
 
-- **Always snapshot before interacting** — refs are ephemeral and change every time
+- **Always snapshot before interacting** — refs hold for the current page and reset on navigation
 - **Use `fill` instead of `type`** when replacing existing text in input fields
+- **On a big page, `snapshot --map` then `snapshot --within=<ref or name>`** instead of reading the whole file; refs in `--within` come from the last snapshot
 - **Use `--mode=read`** for snapshot when you need to extract article content or data
 - **Use `back`/`forward`** to navigate browser history instead of re-entering URLs
 - **Use `upload`** for file inputs — pass absolute paths to the files

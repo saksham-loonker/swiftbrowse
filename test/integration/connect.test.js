@@ -7,6 +7,7 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { connect } from '../../src/index.js';
 
 describe('connect() — page handle contract', () => {
@@ -48,7 +49,7 @@ describe('connect() — page handle contract', () => {
       // Same post-exit race as cleanupBrowser — Chromium may still hold
       // files briefly; retry rmSync on ENOTEMPTY/EBUSY.
       for (let i = 0; i < 10; i++) {
-        try { rmSync(userDir, { recursive: true, force: true }); break; }
+        try { rmSync(userDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }); break; }
         catch (e) {
           if (e.code !== 'ENOTEMPTY' && e.code !== 'EBUSY') break;
           await new Promise((r) => setTimeout(r, 100));
@@ -209,7 +210,7 @@ describe('connect() — page handle contract', () => {
         'downloaded file body must match what the server sent');
     } finally {
       await page.close();
-      try { rmSync(dlDir, { recursive: true, force: true }); } catch {}
+      try { rmSync(dlDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }); } catch {}
       await new Promise((r) => server.close(r));
     }
   });
@@ -354,6 +355,75 @@ describe('connect() — page handle contract', () => {
     }
   });
 
+  it('snapshot reads a real cross-site iframe + clicks land in it (N32)', async () => {
+    // localhost vs 127.0.0.1 are different sites, so under --site-per-process the
+    // iframe is a true OOPIF: Page.getFrameTree on the parent lists no child for
+    // it. (The H2 data: URL iframe above stays in-process and never hit this.)
+    const srv = http.createServer((req, res) => {
+      res.setHeader('content-type', 'text/html');
+      if (req.url === '/inner') {
+        return res.end('<html><body><button id="b">XSITE-BUTTON</button>'
+          + '<script>document.getElementById("b").addEventListener("click",'
+          + '()=>{document.getElementById("b").textContent="XSITE-CLICKED"})</script></body></html>');
+      }
+      res.end(`<html><body><h1>XSITE-OUTER</h1><iframe title="x-site" `
+        + `src="http://127.0.0.1:${srv.address().port}/inner" width="400" height="200"></iframe></body></html>`);
+    });
+    await new Promise((r) => srv.listen(0, r));
+    const page = await connect({ mode: 'headless' });
+    try {
+      await page.goto(`http://localhost:${srv.address().port}/`);
+      await new Promise((r) => setTimeout(r, 1000));
+      const snap = await page.snapshot();
+      assert.ok(snap.includes('XSITE-BUTTON'),
+        `snapshot must surface cross-site iframe content, got:\n${snap}`);
+      const m = snap.match(/button[^[]*XSITE-BUTTON[^[]*\[ref=(\d+)\]/);
+      assert.ok(m, `expected a [ref=N] for the iframe button, got:\n${snap}`);
+      await page.click(m[1]);
+      const snap2 = await page.snapshot();
+      assert.ok(snap2.includes('XSITE-CLICKED'),
+        `click(ref) must land in the cross-site iframe, got:\n${snap2}`);
+    } finally {
+      await page.close();
+      srv.close();
+    }
+  });
+
+  it('snapshot reads a nested cross-site iframe + clicks land in it (N33)', async () => {
+    // localhost -> 127.0.0.1 -> 127.0.0.2: three sites, so "deep" is an OOPIF
+    // inside an OOPIF. Its attach event arrives on the "mid" child session.
+    const srv = http.createServer((req, res) => {
+      const port = srv.address().port;
+      res.setHeader('content-type', 'text/html');
+      if (req.url === '/deep') {
+        return res.end('<html><body><button id="b" onclick="this.textContent=\'DEEP-CLICKED\'">DEEP-BUTTON</button></body></html>');
+      }
+      if (req.url === '/mid') {
+        return res.end(`<html><body><button>MID-BUTTON</button><iframe title="deep" `
+          + `src="http://127.0.0.2:${port}/deep" width="300" height="100"></iframe></body></html>`);
+      }
+      res.end(`<html><body><h1>NEST-OUTER</h1><iframe title="mid" `
+        + `src="http://127.0.0.1:${port}/mid" width="400" height="250"></iframe></body></html>`);
+    });
+    await new Promise((r) => srv.listen(0, '0.0.0.0', r));
+    const page = await connect({ mode: 'headless' });
+    try {
+      await page.goto(`http://localhost:${srv.address().port}/`);
+      await new Promise((r) => setTimeout(r, 2000));
+      const snap = await page.snapshot();
+      assert.ok(snap.includes('MID-BUTTON'), `mid frame missing, got:\n${snap}`);
+      assert.ok(snap.includes('DEEP-BUTTON'), `nested frame missing, got:\n${snap}`);
+      const m = snap.match(/button[^[]*DEEP-BUTTON[^[]*\[ref=(\d+)\]/);
+      assert.ok(m, `expected a [ref=N] for the deep button, got:\n${snap}`);
+      await page.click(m[1]);
+      const snap2 = await page.snapshot();
+      assert.ok(snap2.includes('DEEP-CLICKED'), `click must land in nested frame, got:\n${snap2}`);
+    } finally {
+      await page.close();
+      srv.close();
+    }
+  });
+
   it('switchTab actually swaps the working session (F4)', async () => {
     const page = await connect({ mode: 'headless' });
     try {
@@ -376,6 +446,21 @@ describe('connect() — page handle contract', () => {
         `snapshot after switchTab should show new tab content, got:\n${snap}`);
       assert.ok(!snap.includes('page one'),
         'snapshot must NOT still reflect the original tab');
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('tabs()/switchTab(0) hide the stray launch about:blank (launch mode)', async () => {
+    const page = await connect({ mode: 'headless' });
+    try {
+      await page.goto('data:text/html,<title>ONLY</title><h1>only tab</h1>');
+      const tabs = await page.tabs();
+      assert.equal(tabs.length, 1, `expected one tab, got ${JSON.stringify(tabs)}`);
+      assert.deepEqual(tabs.map((t) => t.index), [0]);
+      await page.switchTab(0);
+      const snap = await page.snapshot();
+      assert.ok(snap.includes('only tab'), `switchTab(0) must stay on the page, got:\n${snap}`);
     } finally {
       await page.close();
     }

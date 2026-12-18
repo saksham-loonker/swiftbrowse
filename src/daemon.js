@@ -13,8 +13,11 @@ import { writeFileSync, mkdirSync, existsSync, readFileSync, unlinkSync, openSyn
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { connect } from './index.js';
+import { overNote } from './zoom.js';
 import { formatReadable } from './readable.js';
 import { cleanOld } from './output-clean.js';
+import { isHttpError } from './navigation.js';
+import { attachCapture } from './capture.js';
 
 /** Owner-only file write helper — daemon artifacts can hold authenticated content. */
 function writeFilePrivate(path, data) {
@@ -32,15 +35,6 @@ function tokenMatches(expected, got) {
 }
 
 const SESSION_FILE = 'session.json';
-const MAX_LOG_ENTRIES = 10000;
-function pushBounded(log, entry) {
-  if (log.length >= MAX_LOG_ENTRIES) log.shift();
-  log.push(entry);
-}
-function rememberRequest(pending, id, entry) {
-  if (pending.size >= MAX_LOG_ENTRIES) pending.delete(pending.keys().next().value);
-  pending.set(id, entry);
-}
 
 
 /**
@@ -77,6 +71,7 @@ export function buildDaemonArgs(opts, absDir, initialUrl, cliPath) {
   }
   if (opts.blockPrivateNetwork) args.push('--block-private-network');
   if (opts.uploadDir) args.push('--upload-dir', opts.uploadDir);
+  if (opts.allowHosts) args.push('--allow-hosts', opts.allowHosts.join(','));
   return args;
 }
 
@@ -103,78 +98,6 @@ export function deserializeBiDi(r) {
     // value if BiDi provided one, else the type name (matches CDP's coarseness).
     default: return r.value !== undefined ? r.value : r.type;
   }
-}
-
-/**
- * Wire Firefox/BiDi console + network capture onto the daemon's log arrays.
- * The BiDi analogue of the CDP `Runtime.consoleAPICalled` / `Network.*`
- * capture — measured event shapes: `log.entryAdded` carries {method, level,
- * args:[{type,value}], text}; the network events key in-flight requests by
- * `request.request` and expose `response.{status,statusText,mimeType}` /
- * top-level `errorText`. Pure + exported so the shape mapping (warn→warning
- * normalization, arg extraction, orphan-safe response/error pairing) is
- * unit-testable against a fake bidi without launching Firefox.
- *
- * @param {object} bidi - BiDi client (async .subscribe(), .on(method, cb))
- * @param {object} sinks
- * @param {Array} sinks.consoleLogs - push-target for console entries
- * @param {Array} sinks.networkLogs - push-target for completed/failed requests
- * @param {Map} sinks.pendingRequests - in-flight request bookkeeping
- * @returns {Promise<void>}
- */
-export async function attachBiDiCapture(bidi, { consoleLogs, networkLogs, pendingRequests }) {
-  await bidi.subscribe([
-    'log.entryAdded',
-    'network.beforeRequestSent',
-    'network.responseCompleted',
-    'network.fetchError',
-  ]);
-
-  bidi.on('log.entryAdded', (e) => {
-    pushBounded(consoleLogs, {
-      // Map BiDi's console method (or level for uncaught JS errors) to CDP's
-      // `type` vocabulary so `console-logs --level warning` matches on both
-      // engines — BiDi says 'warn', CDP says 'warning'.
-      type: e.method === 'warn' ? 'warning' : (e.method || e.level),
-      timestamp: new Date().toISOString(),
-      // Primitive args carry a usable `.value`; objects/arrays/functions carry a
-      // nested {type,value} serialization we must NOT splat into the log (it's
-      // deep junk) — fall back to the type name, mirroring the CDP capture which
-      // logs a RemoteObject's `.description` ("Object") for non-primitives.
-      args: Array.isArray(e.args) && e.args.length
-        ? e.args.map((a) => (a.value !== undefined && typeof a.value !== 'object' ? a.value : a.type))
-        : [e.text],
-    });
-  });
-
-  bidi.on('network.beforeRequestSent', (e) => {
-    rememberRequest(pendingRequests, e.request.request, {
-      url: e.request.url,
-      method: e.request.method,
-      timestamp: new Date().toISOString(),
-    });
-  });
-
-  bidi.on('network.responseCompleted', (e) => {
-    const req = pendingRequests.get(e.request.request);
-    if (req) {
-      pushBounded(networkLogs, {
-        ...req,
-        status: e.response.status,
-        statusText: e.response.statusText,
-        mimeType: e.response.mimeType,
-      });
-      pendingRequests.delete(e.request.request);
-    }
-  });
-
-  bidi.on('network.fetchError', (e) => {
-    const req = pendingRequests.get(e.request.request);
-    if (req) {
-      pushBounded(networkLogs, { ...req, status: 0, error: e.errorText });
-      pendingRequests.delete(e.request.request);
-    }
-  });
 }
 
 /**
@@ -244,9 +167,10 @@ export async function runDaemon(opts, outputDir, initialUrl) {
   // token is written into session.json (mode 0600) so only the owner reads it.
   const authToken = randomBytes(32).toString('hex');
 
-  // Connect to browser
-  const page = await connect({
-    engine: opts.engine,
+  // Connect to browser. Engine is a parameter so `switch-engine` can reuse the
+  // exact same open options with a different one.
+  const connectPage = (engine) => connect({
+    engine,
     mode: opts.mode || 'headless',
     port: opts.port ? Number(opts.port) : undefined,
     consent: opts.consent,
@@ -258,10 +182,12 @@ export async function runDaemon(opts, outputDir, initialUrl) {
     blockUrls: opts.blockUrls,
     blockPrivateNetwork: opts.blockPrivateNetwork,
     uploadDir: opts.uploadDir,
+    allowHosts: opts.allowHosts,
     // incognito neuters injectCookies() session-wide; cookies:false (below)
     // is the legacy per-open equivalent. Either yields a logged-out session.
     incognito: opts.incognito || opts.cookies === false,
   });
+  let page = await connectPage(opts.engine);
 
   // Console + network log capture. CDP uses Runtime/Network events off
   // page.cdp; the Firefox/BiDi engine (page.bidi) captures the same shape over
@@ -271,51 +197,16 @@ export async function runDaemon(opts, outputDir, initialUrl) {
   const networkLogs = [];
   const pendingRequests = new Map();
 
-  if (page.cdp) {
-    await page.cdp.send('Runtime.enable');
-    page.cdp.on('Runtime.consoleAPICalled', (params) => {
-      pushBounded(consoleLogs, {
-        type: params.type,
-        timestamp: new Date().toISOString(),
-        args: params.args.map((a) => a.value ?? a.description ?? a.type),
-      });
-    });
+  await attachCapture(page, { consoleLogs, networkLogs, pendingRequests });
 
-    // Network log capture (Network.enable already called by connect)
-    page.cdp.on('Network.requestWillBeSent', (params) => {
-      rememberRequest(pendingRequests, params.requestId, {
-        url: params.request.url,
-        method: params.request.method,
-        timestamp: new Date().toISOString(),
-      });
-    });
-
-    page.cdp.on('Network.responseReceived', (params) => {
-      const req = pendingRequests.get(params.requestId);
-      if (req) {
-        pushBounded(networkLogs, {
-          ...req,
-          status: params.response.status,
-          statusText: params.response.statusText,
-          mimeType: params.response.mimeType,
-        });
-        pendingRequests.delete(params.requestId);
-      }
-    });
-
-    page.cdp.on('Network.loadingFailed', (params) => {
-      const req = pendingRequests.get(params.requestId);
-      if (req) {
-        pushBounded(networkLogs, {
-          ...req,
-          status: 0,
-          error: params.errorText,
-        });
-        pendingRequests.delete(params.requestId);
-      }
-    });
-  } else if (page.bidi) {
-    await attachBiDiCapture(page.bidi, { consoleLogs, networkLogs, pendingRequests });
+  // The first snapshot after a goto waits once for the network to go quiet (idle 500ms,
+  // capped 3s): a page's load event is not its last request. Library timing is unchanged.
+  let settlePending = false;
+  async function settleOnce(settle) {
+    if (!settlePending) return;
+    settlePending = false;
+    if (settle === false) return;
+    try { await page.waitForNetworkIdle({ idle: 500, timeout: 3000 }); } catch { /* best-effort */ }
   }
 
   // Navigate to initial URL if provided
@@ -324,6 +215,7 @@ export async function runDaemon(opts, outputDir, initialUrl) {
       try { await page.injectCookies(initialUrl, { browser: opts.browser }); } catch { /* no cookies */ }
     }
     await page.goto(initialUrl, opts.timeout ? Number(opts.timeout) : 30000);
+    settlePending = true;
   }
 
   // Default prune mode
@@ -332,16 +224,27 @@ export async function runDaemon(opts, outputDir, initialUrl) {
   // Command handlers
   const handlers = {
     async goto({ url, timeout }) {
-      await page.goto(url, timeout || 30000);
-      return { ok: true };
+      const { status } = await page.goto(url, timeout || 30000);
+      settlePending = true;
+      return isHttpError(status) ? { ok: true, status } : { ok: true };
     },
 
-    async snapshot({ mode }) {
+    async snapshot({ mode, links, within, map, full, maxChars, settle }) {
+      await settleOnce(settle);
       const pruneMode = mode || defaultPruneMode;
-      const text = await page.snapshot({ mode: pruneMode });
+      const text = await page.snapshot({ mode: pruneMode, links, within, map });
       const ts = new Date().toISOString().replace(/[:.]/g, '-');
       const file = join(absDir, `page-${ts}.yml`);
       writeFilePrivate(file, text);
+      // Over the cap with no zoom asked for: the file stays complete, and the
+      // map (a few % of the page) comes back too, to zoom from. Same as MCP.
+      if (within == null && !map && !full && text.length > (maxChars ?? 30000)) {
+        const outline = await page.snapshot({ links, map: true });
+        if (outline.length <= (maxChars ?? 30000)) return { ok: true, file, map: outline };
+      }
+      if ((within != null || map) && !full && text.length > (maxChars ?? 30000)) {
+        return { ok: true, file, note: overNote(within != null ? 'zoom' : 'map', text.length, maxChars ?? 30000, true) };
+      }
       return { ok: true, file };
     },
 
@@ -400,6 +303,11 @@ export async function runDaemon(opts, outputDir, initialUrl) {
 
     async hover({ ref }) {
       await page.hover(String(ref));
+      return { ok: true };
+    },
+
+    async hold({ ref, ms }) {
+      await page.hold(String(ref), Math.min(Math.max(Number(ms) || 10000, 0), 30000));
       return { ok: true };
     },
 
@@ -561,6 +469,34 @@ export async function runDaemon(opts, outputDir, initialUrl) {
       return { ok: true, file, count: logs.length };
     },
 
+    async 'switch-engine'({ engine }) {
+      if (engine !== 'chromium' && engine !== 'firefox') {
+        return { ok: false, error: 'engine must be "chromium" or "firefox"' };
+      }
+      if (engine === page.engine) return { ok: true, value: `already on ${engine}; nothing changed` };
+      if (opts.port) return { ok: false, error: 'cannot switch engines on an attached browser (--port)' };
+      // Connect the new browser first: if it fails to launch, the old page
+      // keeps serving. Only then retire the old one.
+      const next = await connectPage(engine);
+      try {
+        await attachCapture(next, { consoleLogs, networkLogs, pendingRequests });
+        if (initialUrl && opts.cookies !== false) {
+          try { await next.injectCookies(initialUrl, { browser: opts.browser }); } catch { /* no cookies */ }
+        }
+      } catch (err) {
+        await next.close().catch(() => {});
+        throw err;
+      }
+      const old = page;
+      page = next;
+      consoleLogs.length = 0;
+      networkLogs.length = 0;
+      pendingRequests.clear();
+      await old.close().catch(() => {});
+      writeSession();
+      return { ok: true, value: `switched to ${engine} — the previous page, tabs and refs are gone; run goto` };
+    },
+
     async close() {
       await page.close();
       // Clean up session file
@@ -669,16 +605,19 @@ export async function runDaemon(opts, outputDir, initialUrl) {
   // Write session.json so parent/clients can find us. Owner-only: it carries
   // the auth token that gates /command.
   const sessionPath = join(absDir, SESSION_FILE);
-  writeFilePrivate(sessionPath, JSON.stringify({
+  const startedAt = new Date().toISOString();
+  // Rewritten by switch-engine so status/doctor see the live engine.
+  const writeSession = () => writeFilePrivate(sessionPath, JSON.stringify({
     port,
     pid: process.pid,
     token: authToken,
-    startedAt: new Date().toISOString(),
+    startedAt,
     // Persisted so `status`/`doctor` can report the live engine + feature set
     // without an HTTP round-trip (page.engine/capabilities, added in v0.21.0).
     engine: page.engine,
     capabilities: page.capabilities,
   }));
+  writeSession();
 
   // Handle SIGTERM gracefully
   const shutdown = async () => {
