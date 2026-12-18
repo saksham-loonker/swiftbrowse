@@ -1,4 +1,23 @@
-# SwiftBrowse 0.24 migration
+# SwiftBrowse migration
+
+## 0.32
+
+This release merges BareBrowse through v0.31.1 (`8fd537f`) and adds snapshot diffs,
+declarative scraping and record/replay flows. Changes a consumer may notice:
+
+- Refs are stable within a page and reset on navigation (they no longer renumber on every snapshot).
+- `goto()` resolves `{ url, status }`; an unreachable host rejects with code `NAV_FAILED`, and a
+  site-locked host with `NAV_BLOCKED`. A non-2xx page resolves and the snapshot starts with a warning.
+- `click()` throws when another element covers the target or the target is disabled.
+- MCP tools carry annotations and an access tier (`SWIFTBROWSE_TIER=r|rw|rwx`, default `rwx`);
+  `SWIFTBROWSE_ALLOW` locks navigation to listed hosts.
+- The packaged files include all of `commands/`.
+- New, opt-in: `snapshot({ diff })`, `scrape(schema)`, `startRecording()`/`stopRecording()`/`replay()`,
+  `createBrowseTools({ diffAfterAction })`. Existing calls behave as before.
+
+To pull future upstream changes run `node scripts/upstream-sync.mjs status`, then `merge` on a branch.
+
+## 0.24
 
 This release integrates BareBrowse through `25f058214151b6d80f93c0724a533100949ee544` (v0.23.0). All 144 upstream commits are ancestors of the merge. The nested source checkout is excluded from the project and package; the integrated code needs no checkout of BareBrowse.
 

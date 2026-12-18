@@ -1,6 +1,6 @@
 # SwiftBrowse integration context
 
-SwiftBrowse 0.24.0 is an Apache-2.0 JavaScript ESM library for browser automation by agents. Requires Node 22.13+, an installed Chromium-family browser or Firefox, `ws`, and `@mozilla/readability`. No bundled browser or runtime build step. Read README.md and docs/migration.md for supported behavior.
+SwiftBrowse 0.32.0 is an Apache-2.0 JavaScript ESM library for browser automation by agents. Requires Node 22.13+, an installed Chromium-family browser or Firefox, `ws`, and `@mozilla/readability`. No bundled browser or runtime build step. Read README.md and docs/migration.md for supported behavior.
 
 ## Entry points
 
@@ -11,7 +11,9 @@ SwiftBrowse 0.24.0 is an Apache-2.0 JavaScript ESM library for browser automatio
 
 ## Workflow
 
-Connect, navigate, and snapshot to observe element references. Act through references, then take a fresh snapshot after navigation. For content use `readable()` or `text()`; for data use `extract()`, `links()`, or `table()`. Always close library sessions in `finally`; use `swiftbrowse close` for CLI sessions.
+Connect, navigate, and snapshot to observe element references. Act through references; refs stay stable until a navigation. After an action, `snapshot({ diff: true })` returns only the changed lines. On big pages use `snapshot({ map: true })` and then `within`; for record-like pages use `mode: 'data'`. For content use `readable()` or `text()`; for data use `scrape(schema)` (typed JSON in one call), `extract()`, `links()`, or `table()`. Always close library sessions in `finally`; use `swiftbrowse close` for CLI sessions.
+
+Repeatable tasks: `startRecording()`, act, `stopRecording()` returns a JSON flow that stores elements by role and name; `replay(flow, { vars })` re-finds them per step and needs no model. Secret fields are recorded as `{{placeholders}}`.
 
 `browse` uses the same engine and cleanup as `connect`. Chromium uses CDP; Firefox uses BiDi. Check capabilities before raw protocol or engine-specific operations. Viewports accept strings and objects. Selector screenshots throw when no element matches.
 
@@ -25,4 +27,4 @@ Artifacts live under `.swiftbrowse/`, with authenticated daemon commands and bou
 
 Run `npm ci`, `npm run typecheck`, `npm run build:types`, `npm test`, `npm run check:lockfile`, and `npm pack`. Types are generated from JSDoc during prepack. Integration tests use local fixtures; public-site tests require `SWIFTBROWSE_LIVE_TESTS=1`. Missing Firefox is skipped.
 
-BareBrowse history through v0.23.0 is preserved. Keep LICENSE, NOTICE, and LICENSE-MIT in redistributions.
+BareBrowse history through v0.31.1 is preserved; `node scripts/upstream-sync.mjs status|merge` tracks upstream. Keep LICENSE, NOTICE, and LICENSE-MIT in redistributions.

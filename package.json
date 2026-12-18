@@ -1,7 +1,7 @@
 {
   "name": "swiftbrowse",
-  "version": "0.24.0",
-  "description": "Cross-platform browser automation for agents: Chromium + Firefox, authenticated browsing, ARIA snapshots and structured extraction.",
+  "version": "0.32.0",
+  "description": "Real browsers for agents: Chromium + Firefox, compact ARIA snapshots with diffs, schema scraping, record/replay flows, authenticated browsing.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/saksham-loonker/swiftbrowse.git"
@@ -54,15 +54,20 @@
     "prepack": "npm run build:types"
   },
   "keywords": [
+    "accessibility",
+    "agent",
+    "aria",
+    "automation",
     "browser",
     "cdp",
     "chromium",
-    "aria",
-    "accessibility",
-    "web-scraping",
-    "agent",
+    "firefox",
+    "headless",
     "mcp",
-    "headless"
+    "record-replay",
+    "scraping",
+    "web-scraping",
+    "webdriver-bidi"
   ],
   "optionalDependencies": {
     "wearehere": "1.0.0"

@@ -32,6 +32,7 @@ All output files go to `.swiftbrowse/` in the current directory. Read them with 
 | `swiftbrowse extract 'a.next' --attr=href` | Property or attribute value |
 | `swiftbrowse links` | Link URLs and labels |
 | `swiftbrowse table '#results'` | Headers and rows |
+| `swiftbrowse scrape schema.json` | Structured JSON from a declarative schema, one round trip (see below) |
 | `swiftbrowse screenshot --selector=h1` | Cropped screenshot; missing selectors throw |
 | `swiftbrowse browse-batch --file=urls.txt --incognito` | Batch; nonzero exit on failure |
 
@@ -76,6 +77,7 @@ and preserves it on close. Use `--incognito` to skip authentication injection.
 | `swiftbrowse snapshot --map` | Outline of the page's big boxes (lists, tables, main, …), each with a ref and a size. Cheap (1-2% of the page): use it on big pages, then zoom. A grid of alike cards (products, listings, videos) shows as `group ×18 (6.3k chars) [ref=N]`: zoom it with `--within=<that ref>`. |
 | `swiftbrowse snapshot --within=<box>` | Only that box, as if it were the page. `<box>` = a ref from the map, a role (`table`), `role "name"` (`--within='list "Issues"'`), or an unnamed box by its heading (`--within='list after "Other flights"'`). Repeat the flag for several boxes (page order). Combine with `--mode` / `--links`. Several matches: the map comes back with the matches marked; none: error. |
 | `swiftbrowse snapshot --no-settle` | The first snapshot after a `goto` waits once for the network to go quiet (up to 3s) so late-loading content is in it; this skips the wait. |
+| `swiftbrowse snapshot --diff` | Only what changed since the last snapshot with the same options: `+`/`-` lines under an `@@ under: <ancestor>` header. Use after click/type to see the effect cheaply. Falls back to the full snapshot after navigation. |
 | `swiftbrowse snapshot --full` | A snapshot over `--max-chars` (default 30000) is saved in full and the map is printed after the path; `--full` prints the path alone. |
 | `swiftbrowse readable` | Clean article text → `.swiftbrowse/article-<timestamp>.txt`. For reading/summarising articles (news, blogs, docs); falls back to snapshot on non-articles. |
 | `swiftbrowse screenshot` | Screenshot → `.swiftbrowse/screenshot-<timestamp>.png` |
@@ -137,19 +139,41 @@ The snapshot is a YAML-like ARIA tree. Each line is one node:
 - **act mode** (default): interactive elements + labels — for clicking, typing, navigating
 - **read mode**: all text content — for reading articles, extracting data
 
+### Scrape schemas
+
+Each key maps to a field: `"h1"` (text), `"a.next @href"` (attribute or property),
+`".tag []"` (every match), or an object `{ selector, attr, all, type, pattern, default, fields }`
+where `type` is `string|number|integer|boolean|url|html`, `pattern` is a regex (first group wins)
+and `fields` is a nested schema read from each match:
+
+```sh
+swiftbrowse scrape '{"title":"h1","items":{"selector":"li.product","all":true,"fields":{"name":".name","price":{"selector":".price","type":"number"},"url":{"selector":"a","attr":"href","type":"url"}}}}'
+```
+
+### Flows: record once, replay without an agent
+
+| Command | Description |
+|---------|-------------|
+| `swiftbrowse record start` | Record actions. Elements are stored by role + name, not ref; secret fields (password, PIN, card…) become `{{placeholders}}` |
+| `swiftbrowse record stop [--out=login.json]` | Save the flow (default `.swiftbrowse/flow-<timestamp>.json`, never auto-cleaned) |
+| `swiftbrowse replay login.json --var=password=…` | Replay in the open session, or in its own browser when none is open (cron-friendly). Re-finds every element before each step and names the closest matches if one is gone |
+
 ## Workflow Pattern
 
 1. `swiftbrowse open <url>` — start session
 2. `swiftbrowse snapshot` — observe page (read the .yml file)
 3. Decide action based on snapshot content
 4. `swiftbrowse click/type/fill/press/scroll/drag/upload <ref>` — act
-5. `swiftbrowse snapshot` — observe the result (refs stay the same until a navigation)
+5. `swiftbrowse snapshot --diff` — observe just what changed (refs stay the same until a navigation)
 6. Repeat 3-5 until goal achieved
 7. `swiftbrowse close` — clean up
 
 ## Tips
 
 - **Always snapshot before interacting** — refs hold for the current page and reset on navigation
+- **Use `snapshot --diff` after an action** — a few lines instead of the whole page
+- **Use `scrape` for structured data** — one call instead of many `extract`s
+- **Record repetitive tasks** with `record start`/`record stop`, then `replay` them without an agent
 - **Use `fill` instead of `type`** when replacing existing text in input fields
 - **On a big page, `snapshot --map` then `snapshot --within=<ref or name>`** instead of reading the whole file; refs in `--within` come from the last snapshot
 - **Use `--mode=read`** for snapshot when you need to extract article content or data

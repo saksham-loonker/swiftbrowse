@@ -1,5 +1,55 @@
 # SwiftBrowse changelog
 
+## 0.32.0
+
+### Added
+
+- **Snapshot diffs.** `snapshot({ diff: true })` (MCP `diff`, CLI `--diff`) returns only
+  what changed since the last snapshot taken with the same options: `+`/`-` lines, each
+  hunk headed by its nearest unchanged ancestor. After a click this is typically a few
+  lines instead of thousands. It falls back to the full snapshot after a navigation or
+  when most of the page changed (Myers diff, bounded to 1,000 edits).
+- **Declarative scraping.** `page.scrape(schema)` (MCP `scrape`, CLI `scrape`, agent tool
+  `scrape`) extracts typed JSON in one page evaluation on both engines: selectors,
+  `@attr` and `[]` shorthands, nested record lists, `number`/`integer`/`boolean`/`url`/`html`
+  types, regex capture and defaults. Schemas are validated in Node with the field path
+  in every error.
+- **Flows: record once, replay without an agent.** `startRecording()` / `stopRecording()` /
+  `replay(flow)` (MCP `record_start`, `record_stop`, `replay`; CLI `record start|stop`,
+  `replay`) store each element by accessible role and name instead of ref, and re-find it
+  before every replayed step, so flows survive re-renders. Text typed into password, PIN,
+  card or token fields is never recorded; it becomes a `{{placeholder}}` filled from `vars`.
+  `swiftbrowse replay flow.json` runs in its own browser when no session is open.
+- **Agent adapter:** `createBrowseTools({ diffAfterAction: true })` makes action tools
+  return a diff instead of the full snapshot; `snapshot` takes `diff`; new `scrape` tool.
+- **Upstream monitoring.** `scripts/upstream-sync.mjs` (`status`, `report`, `merge`)
+  tracks BareBrowse and performs a rename-aware three-way merge; the weekly
+  `upstream-watch` workflow opens or updates one `upstream-sync` issue when upstream moves.
+
+### Merged
+
+- All 159 BareBrowse commits through v0.31.1 (8fd537f): stable refs, map + zoom, data mode,
+  link URLs, site lock (`allowHosts`), MCP access tiers and annotations, `hold()`, MCP
+  `logs`, navigation outcomes and `NAV_FAILED`/`NAV_BLOCKED`, cross-site iframe snapshots,
+  late consent dialogs, engine switching, orphan-proof launches. Their notes follow below.
+
+### Fixed
+
+- Cookie extraction: Windows DPAPI unwrapping loads `System.Security` (PowerShell 5 could not
+  resolve `ProtectedData`); keyring helpers run without a shell; databases open read-only
+  and lock-free (`immutable=1`) via a file URL that also works on Windows; one locked or
+  undecryptable browser no longer hides the others; keys are resolved lazily.
+- Pruning no longer drops content below nesting depth 50/100: the guards are replaced by
+  iterative traversals (upstream's goldens had also captured internal `_promote` nodes).
+- Captured console/network logs stay bounded after upstream moved capture to `capture.js`.
+- Chromium temporary profiles use `mkdtemp` in the OS temp dir (also on Windows), are swept
+  when stale, and the browser's stdout is drained; endpoints must be loopback.
+- Firefox launches keep the Windows process-tree handling and bounded stderr.
+- MCP tier map classifies `text`, `extract`, `links` and `table` (previously hidden from `r`/`rw`).
+- In-page evaluation errors report one line, without the injected script's stack.
+- Environment variables are read through one helper (`SWIFTBROWSE_*`, then `BAREBROWSE_*`).
+- Tests that need POSIX shells or symlinks skip on Windows; the package-contents test runs there.
+
 ## 0.24.0
 
 - Merge all 144 BareBrowse commits through v0.23.0, retaining history and Apache-2.0 attribution.
@@ -18,6 +68,367 @@ snapshots use canonical current URLs; batch failures set a nonzero exit status. 
 The following entries preserve BareBrowse's upstream release history.
 
 # Changelog
+
+## [0.31.1] - 2026-11-23
+
+### Docs
+
+- README: the suite section is now a short map of the bare suite (Hands / Rails / Apps) plus what this pairs well with, linking the full list on github.com/hamr0.
+
+## [0.31.0] - 2026-11-19
+
+### Added
+
+- **MCP `logs` tool** (tier `r`): read the page's console or network log inline,
+  one line per entry, for debugging a page or your own app. `kind` (console |
+  network), `level` (console), `failed` (network: status 0 or >= 400), `clear`,
+  `maxChars` (newest entries kept). Logs belong to the browser session and
+  start empty after a release or engine switch.
+
+### Fixed
+
+- **Chromium console capture now includes uncaught errors and unhandled promise
+  rejections** (N47), logged as `{type:'error'}` like Firefox already did. This
+  also fixes CLI `console-logs` on Chromium. Capture follows every browser-session
+  change: Chromium `switchTab` and the hybrid headed relaunch, re-attached
+  before the page loads, so logs keep flowing after a tab switch or a bot page.
+  Pages from `createTab()` are not captured, only the main page and tabs you
+  `switchTab` to.
+
+## [0.30.2] - 2026-11-19
+
+### Changed
+
+- **README rewritten.** It now leads with what swiftbrowse is good at (pruned
+  by default, act/read/data modes, zoom, your own logins, bot handling,
+  Chromium and Firefox), then shows the three ways to use it, the savings, a
+  short comparison, one table of all tools, and how to turn a flow into a
+  script. The long option-by-option text moved out; `swiftbrowse.context.md`
+  holds the full reference. No code changes.
+
+## [0.30.1] - 2026-11-19
+
+### Fixed
+
+- **Firefox `goto()` no longer returns `status: 0` on big streamed pages**
+  (for example Amazon search results). The navigation used to resolve before
+  the response finished, so no status was recorded and a `cf-mitigated` header
+  could be missed. `goto()` now reads the status and the header from the
+  response as soon as it starts, and when the URL redirects (for example
+  `amazon.com` to `www.amazon.com`) it reports the final page, not the first
+  redirect hop.
+- **bareagent `hold` tool caps `ms` at 30000** (default 10000), like the MCP
+  server and the daemon. Before, a huge value overflowed Node's timer and the
+  hold released after about 1 ms.
+
+## [0.30.0] - 2026-11-18
+
+### Changed
+
+- **Refs are now stable within a page.** An element keeps its ref across
+  `snapshot()` calls for as long as the document lives; new elements get new
+  numbers and a number is never reused. Before, every snapshot renumbered, so an
+  old ref could silently click a different element after the page changed. A ref
+  whose element is gone now throws `No element found for ref N ... no longer on
+  the page`. Refs still die on navigation (a new document) and are not stable
+  across reloads. Both engines. `drag()` with a gone element throws the same
+  clear error (it used to surface Chromium's raw "Node is detached") and names
+  the ref that is actually gone.
+- **`click()` throws instead of misclicking.** When another element covers the
+  click point it throws `click blocked: the point is covered by <...>`; when the
+  element is disabled (or has a disabled ancestor) it throws
+  `click blocked: the element is disabled`. Both engines. A control covered by
+  its own `<label>` (a custom checkbox or radio) is not a blocker and clicks
+  normally. Adopters: a click that used to report success and do nothing now
+  throws, so wrap or handle it.
+- **A click that opens a new tab says so.** The next `snapshot()` carries a
+  one-time `[new tab opened by this page ...]` line.
+
+### Fixed
+
+- **Chromium `snapshot()` reads cross-site (out-of-process) iframes**, including
+  iframes nested inside them, which `Page.getFrameTree` omits. Refs inside them
+  click correctly.
+- **Target's "Human verification" block page is now flagged `botBlocked`.** The
+  small-page test counts visible nodes only, so hidden markup no longer hides a
+  challenge page.
+- **`click("ref=441")` and `click("[ref=441]")` are accepted** wherever a ref is
+  resolved, on both engines (the snapshot prints `[ref=441]`).
+- **Stale "refs renumber every snapshot" wording** in error messages, the README
+  and the context guide now describes stable refs.
+
+## [0.29.0] - 2026-11-18
+
+### Fixed
+
+- **Walmart's "Press & Hold" bot challenge (HUMAN/PerimeterX) is now flagged.**
+  It is an HTTP 200 page with no phrase from the English list, so `botBlocked`
+  stayed false. Detection now also looks at structure: an iframe named like a
+  challenge or captcha ("Human verification challenge") counts when it is the
+  content of a small page, or sits in a dialog, with no form field of its own;
+  a reCAPTCHA or hCaptcha widget inside a form does not. The `Robot or human?`
+  heading is a phrase too (Firefox headless never renders the iframe). A
+  Cloudflare `cf-mitigated: challenge` response header flags the page on both
+  engines; `goto()`'s outcome gains `mitigated: true` in that case only.
+- **Firefox `snapshot()` now writes the `[BOT CHALLENGE DETECTED ...]` line**
+  when `botBlocked` is true, as Chromium always did.
+
+- **`botBlocked` and the snapshot marker now follow the page.** Every `snapshot()`
+  recomputes them from the tree it built, so they clear after `hold()` or a
+  click gets you past a challenge (they used to stay set until the next `goto()`).
+  The `cf-mitigated` header counts at `goto()` only, so a later `snapshot()` of
+  the same page is judged on its tree alone.
+- **`tabs()` and `switchTab()` no longer list the stray `about:blank`** a launched
+  Chromium starts with, and they share one list, so indexes agree. Attach mode
+  hides nothing: every tab is the user's own.
+- **Firefox ref lookups descend open shadow roots**, so `click`, `type` and the
+  other ref actions reach elements inside web components, as Chromium does.
+- **`back()` and `forward()` no longer leave a 30s timer running** when the
+  history navigation throws.
+
+### Added
+
+- **`hold(ref, ms = 10000)`**: press an element, wait, release (plain press, no
+  mouse path; a humanlike path did worse against Press & Hold walls). Both
+  engines. MCP tool `hold` (max 30s, tier `rw`), CLI `hold <ref> [ms]`, bareagent
+  tool `hold`. Passed Walmart's challenge 3 of 3 on Chromium with 12s.
+
+## [0.28.0] - 2026-11-16
+
+### Added
+
+- **Map + zoom for `snapshot()`.** `snapshot({ map: true })` returns an outline of
+  the page's big boxes (landmarks, lists, tables, grids, feeds, tabpanels,
+  dialogs) with a ref and a size each; `snapshot({ within })` returns one box, or
+  several in page order, as if it were the whole page: a ref from the map, a
+  role, `role "name"`, or `role after "heading"` for an unnamed box. Works in
+  every mode and with `links`, on both engines. Two or more matches return the
+  map with the matches marked; none, or a ref whose element is gone, throws. The
+  library default is unchanged (byte for byte). MCP `snapshot` gets `map`,
+  `within` and `full`; a snapshot over `maxChars` now also returns the map
+  inline (the full snapshot is still saved to a file). CLI: `snapshot --map`,
+  `--within=<box>` (repeatable), `--full`, `--max-chars=N`.
+- **Map lists card groups.** A grid of alike cards (products, listings, videos)
+  that no landmark, list or table role marks now shows in the map as
+  `- group ×18 (6.3k chars) [ref=N]`, nested where it sits; `within: <ref>` zooms
+  to it and `within: 'group'` selects the groups. Found by structure only (4 or
+  more siblings of one role with similar shape and real text), never inside
+  banner/navigation/contentinfo, never for a list or table. Only the map and
+  `within` output change; default, act, read and data snapshots are unchanged.
+- **MCP and CLI settle once before the first snapshot after a goto.** A page's
+  load event is not its last request (Airbnb on Firefox was incomplete 5 of 5
+  times; Flights about 1 in 5). The first `snapshot` after a `goto` now waits for
+  the network to go quiet (idle 500ms, capped at 3s; about 0.5s on a finished
+  page), best-effort: a timeout is not an error. A goto followed by a click pays
+  nothing. MCP `snapshot` takes `settle: false` and the CLI `snapshot --no-settle`
+  to skip it. The library (`connect()`, `browse()`) is unchanged.
+
+### Fixed
+
+- **Chromium: `goto()` to a hash-only change took 30s.** `goto('/ok#a')` then
+  `goto('/ok#b')` waited for a load event that never fires; it now returns at once
+  with `{ url, status: 0 }`, as Firefox does.
+- **Chromium: refs die when a click or key press navigates to a new document.**
+  An old ref after a link click used to hit whatever element now had that number;
+  it now throws, like after `goto`. Hash links and `pushState` keep refs valid.
+- **Firefox: clicks on elements below the fold.** `click()`, `hover()` and
+  `drag()` threw `move target out of bounds`, so Google's consent interstitial
+  was never dismissed on Firefox. The target is scrolled into view first.
+- **Chromium: `goBack()` / `goForward()` took 30s** when the traversal restored
+  the page from the back/forward cache or landed on a same-document history
+  entry. They now return when the traversal lands.
+- **Chromium: numeric refs.** `click`, `type`, `hover`, `select`, `drag` and
+  `upload` accept a ref as a number as well as a string.
+- **Firefox: refs from before a navigation no longer resolve to another
+  element.** A stale ref now throws, as on Chromium, including after a page
+  script's `history.back()` restores the old document from the bfcache. The
+  token that tracks this lives in an isolated BiDi sandbox realm, out of reach
+  of page script.
+- **Firefox: table cells and image-only links in act/read snapshots.** Cell,
+  column-header and row-header text was dropped, so tables pruned to their name;
+  an image-only link had no name (its `alt` was ignored), so data mode dropped
+  it. Both now match Chromium.
+- **Firefox: consent accept that navigates.** The snapshot after the click no
+  longer reads the consent interstitial before the next page lands (1s settle,
+  as on Chromium).
+- **Consent: `goto()` reports the page behind an accept that navigated.** The
+  resolved `{ url, status }` is the landed page, not the interstitial.
+- **MCP and CLI: a zoom over `maxChars` says why it came back as a file path**,
+  instead of returning the path with no explanation.
+- **Chromium cookie reuse works on KDE.** The KWallet password was
+  base64-decoded before key derivation, which made every encrypted (`v11`)
+  cookie fail to decrypt and get dropped (0 of 17 on a real jar). It is now used
+  as stored, as Chromium does.
+- **Partitioned Chromium cookies are skipped.** A partitioned (CHIPS) cookie
+  sharing name, domain and path with the top-level one could shadow it on merge,
+  as the Firefox reader already avoided.
+
+## [0.27.0] - 2026-10-30
+
+### Added
+
+- **Site lock (`allowHosts`).** `connect({ allowHosts: ['a.com', '*.b.org'] })`
+  and `browse(url, { allowHosts })` confine top-level navigation to a host list
+  on both engines: `goto()`, redirect hops, clicked links, JS jumps, popups and
+  new tabs. A blocked `goto()` rejects with `err.code === 'NAV_BLOCKED'` and
+  `err.host`; the page stays where it was. A blocked in-page jump shows as
+  `[blocked navigation to <host>]` on the next `snapshot()`. Not locked:
+  subresources, iframes, WebSocket. Attach mode (`port`) throws. CLI:
+  `--allow-hosts=a.com,*.b.org` on `open` and `browse`.
+- **MCP tool annotations and access tiers.** Every tool has `readOnlyHint`,
+  `destructiveHint`, `openWorldHint` (and `idempotentHint` where it applies).
+  `SWIFTBROWSE_TIER=r|rw|rwx` (default `rwx`) hides tools above the tier, and a
+  hidden tool answers `Unknown tool`. `SWIFTBROWSE_ALLOW=a.com,*.b.org` sets the
+  site lock. An invalid value of either stops the server at start. The
+  `capabilities` tool and the server instructions report `tier` and
+  `allowHosts`.
+
+## [0.26.0] - 2026-10-27
+
+### Added
+
+- **Opt-in link URLs in snapshots.** `links: true` adds each link's absolute URL
+  after its name, in every mode: `link "name" <absolute-url> [ref=N]`. Headings
+  that wrap a link keep its URL, and in data mode so do group items and table
+  cells. `javascript:` links and same-page `#fragment` links are skipped, and
+  spaces and `<>` in a URL are percent-encoded. It is available as
+  `snapshot({ links: true })`, in `browse()` and `connect()`, as the `links`
+  argument of the MCP `browse` and `snapshot` tools, as `--links` on
+  `swiftbrowse snapshot` and `swiftbrowse browse`, and in the bareagent tools.
+  Off by default, and the output is unchanged when it is off. The data-mode
+  legend gains a links note only when links are on.
+- **`goto()` now reports where it landed.** It resolves `{ url, status }`: the
+  final URL after redirects and the main document's HTTP status, on both
+  engines. `page.lastNavigation` holds the same value and is reset to `null`
+  after `goBack()`, `goForward()`, `reload()` and a tab switch. After a non-2xx
+  `goto()`, the next `snapshot()` and the `browse()` output start with
+  `[HTTP n — the page may be an error page]`. An HTTP 4xx or 5xx is reported,
+  never thrown, including an error response with an empty body. The MCP and
+  CLI `goto` print `ok (HTTP n)` for a non-2xx page.
+- **Network failures reject with a typed error.** An unreachable host (DNS
+  failure, connection refused, TLS error and the like) rejects with
+  `err.code === 'NAV_FAILED'` and the browser's raw message in `err.reason`.
+  Behaviour change: on Chromium, `goto()` and `browse()` to an unreachable host
+  used to resolve with the browser's own error page; they now reject. Firefox
+  already rejected, with an untyped error; it is now the same typed error.
+
+### Fixed
+
+- **A download no longer makes `goto()` wait 30s and time out on Chromium.**
+  Navigating to a URL that turns into a download, or to a 204 response, returns
+  at once. A 204 reports status 204 on both engines.
+- **`swiftbrowse install --skill` works from an npm install.** The skill file
+  was missing from the published package, so the command failed outside a
+  checkout.
+
+## [0.25.0] - 2026-10-26
+
+### Added
+
+- **Opt-in data mode for pages made of records.** `snapshot({ mode: 'data' })`
+  turns tables, listings and repeated items into one line per record instead of
+  a nested tree: table rows are mapped to their column headers, repeated
+  siblings are grouped, and noise is dropped. Refs are shared with the default
+  mode, so you can still click what you read. It is available as
+  `pruneMode: 'data'` in `browse()` and `connect()`, as the `pruneMode`
+  argument of the MCP `browse` and `snapshot` tools, as
+  `swiftbrowse open --prune-mode=data` and `swiftbrowse snapshot --mode=data` in
+  the CLI, and in the bareagent tools. The default (`act`) and `read` output
+  are unchanged.
+- **Every data-mode snapshot starts with a one-line legend.** An agent that has
+  never seen the format learns how to read table rows, groups and
+  title-plus-detail blocks from the output itself. Data mode keeps main content
+  only, so use `act` for menus and page controls. Buttons and links whose only
+  name is an icon-font glyph (private-use characters) are dropped as nameless.
+
+### Fixed
+
+- **A consent dialog whose only button says "Consent" is now dismissed.** The
+  bare label matched no accept pattern, so a Google Funding Choices dialog
+  stayed open. It is matched only inside a consent dialog, never page-wide, so
+  "Manage consent", "Consent settings" and "Do not consent" are not clicked.
+- **Consent dialogs that render 1-3s after load are dismissed.** Consent used
+  to run once, right after navigation, and never looked again. The first
+  `snapshot()` after a `goto()` now checks once more, with no added waiting, and
+  rebuilds the snapshot if it dismissed something. It only fires on the same
+  document the `goto()` landed on, so a later redirect or click to a different
+  page is not auto-accepted, while `pushState` and hash changes on the same
+  page do not skip it. This also applies in attach mode (`connect({port})`).
+  `createTab().goto()` and the one-shot `browse()` are not covered.
+- **Chromium `snapshot()` now honours the `connect({ pruneMode })` default.** It
+  ignored the option and always returned `act` output, while Firefox honoured
+  it. An explicit `snapshot({ mode })` still wins, then the `connect()` default,
+  then `act`. Behaviour change: Chromium callers who set `pruneMode` (for
+  example `read`) will now get that mode from a bare `snapshot()`.
+- **Data mode's "% pruned" no longer counts the legend.** A tiny page could
+  report a negative figure because the legend outweighed the content. A page
+  with no records now returns an empty string instead of a lone legend line.
+
+## [0.24.1] - 2026-10-25
+
+### Fixed
+
+- **Browsers are no longer orphaned when the launching process is hard-killed.**
+  `kill -9`, a process-group SIGKILL or a crash used to leave Chromium or
+  Firefox running forever. Chromium is now tethered to its launcher through
+  `--remote-debugging-pipe` (all launches), so it exits when the launcher dies.
+  Firefox is tethered with `setpriv --pdeathsig` on Linux when `setpriv` is
+  installed. Where there is no `setpriv`, on non-Linux systems, or with Snap
+  Firefox (a setuid wrapper defeats the tether), a hard kill can still orphan
+  the browser.
+- **Stale temporary directories of dead launchers are cleaned up.** At the next
+  launch, leftover `swiftbrowse-*` profile and download directories whose
+  launcher is gone are removed, in both `/tmp` and the system temp directory. A
+  directory whose browser lock is still live is kept. Profile and download
+  directory names now carry the launcher's pid to make this possible. A reused
+  pid or a changed hostname keeps a directory instead of removing it.
+
+## [0.24.0] - 2026-10-23
+
+### Added
+
+- **Switch browser engine mid-session.** The MCP server has a new
+  `switch_engine` tool (`chromium` or `firefox`), so an agent no longer needs a
+  server restart to try the other engine. The page, tabs and refs are reset
+  (call `goto` again); logins from your real browser are re-injected on the next
+  `goto`. Expect about 2s to Chromium and 4-5s to Firefox. Switching to the
+  active engine is a no-op.
+- **`swiftbrowse switch-engine <chromium|firefox>` for CLI sessions.** Swaps the
+  daemon's browser in place. The new browser is connected first, so a failed
+  launch leaves the old one running. Refused when the session was opened with
+  `--port` (attached to your own browser). Console and network capture are
+  re-attached to the new browser.
+- **MCP `capabilities` reports the last cookie injection.** It now returns a
+  `cookies` field with the URL, how many cookies were injected, and each as
+  `name @ domain/path`, plus any read error, so an agent can tell "logged out"
+  from "no cookie found" from "the cookie read failed". Names, domains and paths
+  only, never values.
+
+### Fixed
+
+- **Same-name cookies on different paths are no longer dropped.** The default
+  merge of Chromium and Firefox cookie jars keyed cookies by name and domain, so
+  two cookies differing only by path collapsed into one. They are now keyed by
+  name, domain and path.
+- **Partitioned (CHIPS) Firefox cookies are skipped.** A partitioned cookie
+  sharing a name, domain and path with the top-level cookie could replace it in
+  the injected set, so a site saw the embed's value instead of your login
+  cookie. Only top-level cookies are injected.
+- **A non-numeric `wait_for` timeout no longer resets the page.** A value like
+  `"abc"` made the deadline invalid, which fired after about 1ms and wiped the
+  page. Numeric strings are now accepted, and anything not a positive number
+  falls back to the 30s default.
+- **A browser that fails to start no longer leaks.** When Chromium or Firefox
+  timed out, exited early or failed to spawn, the process and its temporary
+  profile directory were left behind forever (and could hang a test run). Both
+  are now killed and removed before the error is raised.
+- **Chromium cleanup kills helper processes even after the main process
+  exited.** Helpers sharing its process group used to survive and keep the
+  deleted profile directory open.
+
+### Docs
+
+- The CLI skill docs now mention the 7-day output cleanup at `swiftbrowse open`.
 
 ## [0.23.0] - 2026-10-14
 
