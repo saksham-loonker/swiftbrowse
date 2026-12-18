@@ -1,0 +1,58 @@
+name: Upstream watch
+
+# Tracks BareBrowse, the project SwiftBrowse forked from. When upstream main has
+# commits we have not merged, one issue (label: upstream-sync) is opened, or
+# updated in place, with the releases, commits and the merge command.
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'   # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Compare with upstream
+        id: status
+        run: |
+          node scripts/upstream-sync.mjs status --json > "$RUNNER_TEMP/status.json"
+          echo "behind=$(node -e "console.log(require(process.argv[1]).behind)" "$RUNNER_TEMP/status.json")" >> "$GITHUB_OUTPUT"
+          node scripts/upstream-sync.mjs report > "$RUNNER_TEMP/report.md"
+      - name: Open or update the sync issue
+        if: steps.status.outputs.behind != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEHIND: ${{ steps.status.outputs.behind }}
+        run: |
+          gh label create upstream-sync --color 5319e7 --description "BareBrowse changes to merge" 2>/dev/null || true
+          title="Upstream BareBrowse: ${BEHIND} commit(s) to merge"
+          number=$(gh issue list --label upstream-sync --state open --json number --jq '.[0].number')
+          if [ -n "$number" ]; then
+            gh issue edit "$number" --title "$title" --body-file "$RUNNER_TEMP/report.md"
+          else
+            gh issue create --title "$title" --label upstream-sync --body-file "$RUNNER_TEMP/report.md"
+          fi
+      - name: Close the sync issue when caught up
+        if: steps.status.outputs.behind == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(gh issue list --label upstream-sync --state open --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "Caught up with upstream BareBrowse."
+          done

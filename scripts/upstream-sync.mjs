@@ -3,6 +3,7 @@
  * upstream-sync.mjs — track and merge BareBrowse, the project SwiftBrowse forked from.
  *
  *   node scripts/upstream-sync.mjs status [--json]   commits/releases upstream has that we lack
+ *   node scripts/upstream-sync.mjs report            Markdown summary (used by the upstream-watch workflow)
  *   node scripts/upstream-sync.mjs merge             rename-aware three-way merge into the work tree
  *
  * A plain `git merge` conflicts on nearly every upstream change, because SwiftBrowse
@@ -69,6 +70,36 @@ export function status() {
   return { base, tip, behind: commits.length, releases, commits, files };
 }
 
+/**
+ * Markdown report of what upstream has that we lack.
+ * @param {ReturnType<typeof status>} s
+ */
+export function report(s) {
+  const web = 'https://github.com/hamr0/barebrowse';
+  const lines = [
+    `BareBrowse \`main\` is **${s.behind} commit(s)** ahead of our last merge (${s.base.slice(0, 7)} → [${s.tip.slice(0, 7)}](${web}/commit/${s.tip})).`,
+    '',
+  ];
+  if (s.releases.length) lines.push('### Releases', '', ...s.releases.map((r) => `- ${r}`), '');
+  const manual = s.files.map((f) => f.split('\t').pop()).filter((f) => MANUAL.has(f));
+  lines.push(
+    '### Merge',
+    '',
+    '```sh',
+    'git checkout -b merge/barebrowse-$(date +%Y%m%d) && node scripts/upstream-sync.mjs merge',
+    '```',
+    '',
+    `Resolve the listed conflicts${manual.length ? ` and hand-merge ${manual.map((f) => `\`${f}\``).join(', ')}` : ''}, then run the full verification (typecheck, tests, lockfile, pack).`,
+    '',
+    `<details><summary>${s.commits.length} commit(s), ${s.files.length} file(s)</summary>`,
+    '',
+    ...s.commits.slice(0, 200).map((c) => `- [\`${c.sha.slice(0, 7)}\`](${web}/commit/${c.sha}) ${c.subject.replace(/[<>]/g, '')}`),
+    '',
+    '</details>',
+  );
+  return lines.join('\n');
+}
+
 export function merge() {
   if (git(['status', '--porcelain', '--untracked-files=no']).trim()) throw new Error('work tree has changes; commit or stash first');
   const { base, tip, behind } = status();
@@ -122,12 +153,14 @@ if (import.meta.url === `file://${process.argv[1].replace(/\\/g, '/').replace(/^
         console.log(`upstream ${s.tip.slice(0, 7)}, merge base ${s.base.slice(0, 7)}: ${s.behind} commit(s) behind`);
         for (const r of s.releases) console.log(`  release ${r}`);
       }
+    } else if (cmd === 'report') {
+      console.log(report(status()));
     } else if (cmd === 'merge') {
       const r = merge();
       for (const [k, v] of Object.entries(r)) if (v.length) console.log(`${k}:\n  ${v.join('\n  ')}`);
       if (r.conflicts.length || r.manual.length) process.exitCode = 1;
     } else {
-      console.error('usage: upstream-sync.mjs status [--json] | merge');
+      console.error('usage: upstream-sync.mjs status [--json] | report | merge');
       process.exitCode = 2;
     }
   } catch (e) {
